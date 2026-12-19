@@ -1,0 +1,455 @@
+"""Repository layer encapsulating all SQLAlchemy queries and persistence operations."""
+
+from datetime import datetime
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.domain_models import (
+    Appointment,
+    AuditLog,
+    Branch,
+    ClinicSettings,
+    Consultation,
+    Doctor,
+    DoctorLeaveBreak,
+    DoctorSchedule,
+    FollowUpRecommendation,
+    NotificationRecord,
+    Patient,
+    QueueEntry,
+    User,
+)
+from app.utils.custom_algorithms import custom_contains_ignore_case, custom_sort_by_key
+
+
+class BranchRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def create(self, branch: Branch) -> Branch:
+        self.db.add(branch)
+        self.db.flush()
+        return branch
+
+    def get_by_id(self, branch_id: str) -> Branch | None:
+        return self.db.get(Branch, branch_id)
+
+    def get_by_code(self, branch_code: str) -> Branch | None:
+        stmt = select(Branch).where(Branch.branch_code == branch_code)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def list_all(self) -> list[Branch]:
+        return list(self.db.execute(select(Branch)).scalars().all())
+
+    def get_settings(self, branch_id: str) -> ClinicSettings | None:
+        stmt = select(ClinicSettings).where(ClinicSettings.branch_id == branch_id)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def save_settings(self, settings_obj: ClinicSettings) -> ClinicSettings:
+        self.db.add(settings_obj)
+        self.db.flush()
+        return settings_obj
+
+
+class UserRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def create(self, user: User) -> User:
+        self.db.add(user)
+        self.db.flush()
+        return user
+
+    def get_by_id(self, user_id: str) -> User | None:
+        return self.db.get(User, user_id)
+
+    def get_by_email(self, email: str) -> User | None:
+        stmt = select(User).where(User.email == email)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+
+class PatientRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def create(self, patient: Patient) -> Patient:
+        self.db.add(patient)
+        self.db.flush()
+        return patient
+
+    def get_by_id(self, patient_id: str) -> Patient | None:
+        return self.db.get(Patient, patient_id)
+
+    def get_by_user_id(self, user_id: str) -> Patient | None:
+        stmt = select(Patient).where(Patient.user_id == user_id)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_by_phone(self, phone: str) -> Patient | None:
+        stmt = select(Patient).where(Patient.phone == phone)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_by_email(self, email: str) -> Patient | None:
+        stmt = select(Patient).where(Patient.email == email)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def search(self, query_text: str) -> list[Patient]:
+        all_patients = list(self.db.execute(select(Patient)).scalars().all())
+        matches: list[Patient] = []
+        idx = 0
+        while idx < len(all_patients):
+            p = all_patients[idx]
+            matched = False
+            if custom_contains_ignore_case(p.id, query_text):
+                matched = True
+            elif custom_contains_ignore_case(p.full_name, query_text):
+                matched = True
+            elif custom_contains_ignore_case(p.phone, query_text):
+                matched = True
+            elif p.email is not None and custom_contains_ignore_case(p.email, query_text):
+                matched = True
+            if matched:
+                matches.append(p)
+            idx = idx + 1
+        return matches
+
+
+class DoctorRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def create(self, doctor: Doctor) -> Doctor:
+        self.db.add(doctor)
+        self.db.flush()
+        return doctor
+
+    def get_by_id(self, doctor_id: str) -> Doctor | None:
+        return self.db.get(Doctor, doctor_id)
+
+    def get_by_user_id(self, user_id: str) -> Doctor | None:
+        stmt = select(Doctor).where(Doctor.user_id == user_id)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def list_doctors(
+        self,
+        specialization: str | None = None,
+        available_only: bool = False,
+        branch_id: str | None = None,
+        include_inactive: bool = False,
+    ) -> list[Doctor]:
+        all_docs = list(self.db.execute(select(Doctor)).scalars().all())
+        branch_doc_ids: list[str] = []
+        if branch_id is not None:
+            schedules = list(
+                self.db.execute(
+                    select(DoctorSchedule).where(DoctorSchedule.branch_id == branch_id)
+                )
+                .scalars()
+                .all()
+            )
+            s_idx = 0
+            while s_idx < len(schedules):
+                branch_doc_ids.append(schedules[s_idx].doctor_id)
+                s_idx = s_idx + 1
+
+        filtered: list[Doctor] = []
+        idx = 0
+        while idx < len(all_docs):
+            doc = all_docs[idx]
+            if not include_inactive and not doc.is_active:
+                idx = idx + 1
+                continue
+            if available_only and doc.availability_status != "AVAILABLE":
+                idx = idx + 1
+                continue
+            if specialization is not None and not custom_contains_ignore_case(
+                doc.specialization, specialization
+            ):
+                idx = idx + 1
+                continue
+            if branch_id is not None:
+                found_in_branch = False
+                b_idx = 0
+                while b_idx < len(branch_doc_ids):
+                    if branch_doc_ids[b_idx] == doc.id:
+                        found_in_branch = True
+                        break
+                    b_idx = b_idx + 1
+                if not found_in_branch:
+                    idx = idx + 1
+                    continue
+            filtered.append(doc)
+            idx = idx + 1
+        return filtered
+
+    def add_schedule(self, sched: DoctorSchedule) -> DoctorSchedule:
+        self.db.add(sched)
+        self.db.flush()
+        return sched
+
+    def get_schedules(self, doctor_id: str, branch_id: str | None = None) -> list[DoctorSchedule]:
+        stmt = select(DoctorSchedule).where(DoctorSchedule.doctor_id == doctor_id)
+        if branch_id is not None:
+            stmt = stmt.where(DoctorSchedule.branch_id == branch_id)
+        return list(self.db.execute(stmt).scalars().all())
+
+    def add_leave_break(self, leave: DoctorLeaveBreak) -> DoctorLeaveBreak:
+        self.db.add(leave)
+        self.db.flush()
+        return leave
+
+    def get_leaves_for_date(self, doctor_id: str, leave_date: str) -> list[DoctorLeaveBreak]:
+        stmt = select(DoctorLeaveBreak).where(
+            DoctorLeaveBreak.doctor_id == doctor_id,
+            DoctorLeaveBreak.leave_date == leave_date,
+        )
+        return list(self.db.execute(stmt).scalars().all())
+
+
+class AppointmentRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def create(self, appt: Appointment) -> Appointment:
+        self.db.add(appt)
+        self.db.flush()
+        return appt
+
+    def get_by_id(self, appointment_id: str) -> Appointment | None:
+        return self.db.get(Appointment, appointment_id)
+
+    def get_active_for_doctor_on_date(
+        self, branch_id: str, doctor_id: str, appointment_date: str
+    ) -> list[Appointment]:
+        stmt = select(Appointment).where(
+            Appointment.branch_id == branch_id,
+            Appointment.doctor_id == doctor_id,
+            Appointment.appointment_date == appointment_date,
+        )
+        rows = list(self.db.execute(stmt).scalars().all())
+        active: list[Appointment] = []
+        idx = 0
+        while idx < len(rows):
+            if rows[idx].status not in (
+                "CANCELLED",
+                "NO_SHOW",
+                "LEFT_WITHOUT_CONSULTATION",
+                "TRANSFERRED_OUT",
+            ):
+                active.append(rows[idx])
+            idx = idx + 1
+        return active
+
+    def get_active_for_patient_on_date(self, patient_id: str, appointment_date: str) -> list[Appointment]:
+        stmt = select(Appointment).where(
+            Appointment.patient_id == patient_id,
+            Appointment.appointment_date == appointment_date,
+        )
+        rows = list(self.db.execute(stmt).scalars().all())
+        active: list[Appointment] = []
+        idx = 0
+        while idx < len(rows):
+            if rows[idx].status not in (
+                "CANCELLED",
+                "NO_SHOW",
+                "LEFT_WITHOUT_CONSULTATION",
+                "TRANSFERRED_OUT",
+                "COMPLETED",
+            ):
+                active.append(rows[idx])
+            idx = idx + 1
+        return active
+
+    def list_by_patient(self, patient_id: str) -> list[Appointment]:
+        stmt = select(Appointment).where(Appointment.patient_id == patient_id)
+        rows = list(self.db.execute(stmt).scalars().all())
+        return custom_sort_by_key(
+            rows, lambda a: (a.appointment_date, a.appointment_time), descending=True
+        )
+
+    def list_by_doctor(self, doctor_id: str, appointment_date: str | None = None) -> list[Appointment]:
+        stmt = select(Appointment).where(Appointment.doctor_id == doctor_id)
+        if appointment_date is not None:
+            stmt = stmt.where(Appointment.appointment_date == appointment_date)
+        return list(self.db.execute(stmt).scalars().all())
+
+    def list_scheduled_for_sweep(self, branch_id: str | None = None) -> list[Appointment]:
+        stmt = select(Appointment).where(Appointment.status == "SCHEDULED")
+        if branch_id is not None:
+            stmt = stmt.where(Appointment.branch_id == branch_id)
+        return list(self.db.execute(stmt).scalars().all())
+
+    def list_by_date(self, appointment_date: str, branch_id: str | None = None) -> list[Appointment]:
+        stmt = select(Appointment).where(Appointment.appointment_date == appointment_date)
+        if branch_id is not None:
+            stmt = stmt.where(Appointment.branch_id == branch_id)
+        return list(self.db.execute(stmt).scalars().all())
+
+    def count_all(self) -> int:
+        return len(list(self.db.execute(select(Appointment.id)).scalars().all()))
+
+
+class FollowUpRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def create(self, rec: FollowUpRecommendation) -> FollowUpRecommendation:
+        self.db.add(rec)
+        self.db.flush()
+        return rec
+
+    def get_by_id(self, follow_up_id: str) -> FollowUpRecommendation | None:
+        return self.db.get(FollowUpRecommendation, follow_up_id)
+
+    def get_by_booked_appointment(self, appointment_id: str) -> FollowUpRecommendation | None:
+        stmt = select(FollowUpRecommendation).where(
+            FollowUpRecommendation.booked_appointment_id == appointment_id
+        )
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def list_by_patient(self, patient_id: str, status: str | None = None) -> list[FollowUpRecommendation]:
+        stmt = select(FollowUpRecommendation).where(FollowUpRecommendation.patient_id == patient_id)
+        rows = list(self.db.execute(stmt).scalars().all())
+        if status is None:
+            return rows
+        filtered: list[FollowUpRecommendation] = []
+        idx = 0
+        while idx < len(rows):
+            if status == "PENDING":
+                if rows[idx].status in ("RECOMMENDED", "PENDING", "MISSED", "BOOKED"):
+                    filtered.append(rows[idx])
+            elif rows[idx].status == status:
+                filtered.append(rows[idx])
+            idx = idx + 1
+        return filtered
+
+    def list_all(self) -> list[FollowUpRecommendation]:
+        return list(self.db.execute(select(FollowUpRecommendation)).scalars().all())
+
+
+class QueueRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def create(self, entry: QueueEntry) -> QueueEntry:
+        self.db.add(entry)
+        self.db.flush()
+        return entry
+
+    def get_by_id(self, queue_entry_id: str) -> QueueEntry | None:
+        return self.db.get(QueueEntry, queue_entry_id)
+
+    def get_by_appointment(self, appointment_id: str) -> QueueEntry | None:
+        stmt = select(QueueEntry).where(QueueEntry.appointment_id == appointment_id)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_waiting_for_doctor(self, branch_id: str, doctor_id: str) -> list[QueueEntry]:
+        stmt = select(QueueEntry).where(
+            QueueEntry.branch_id == branch_id,
+            QueueEntry.doctor_id == doctor_id,
+            QueueEntry.queue_status == "WAITING",
+        )
+        rows = list(self.db.execute(stmt).scalars().all())
+        return custom_sort_by_key(rows, lambda q: q.queue_position, descending=False)
+
+    def get_active_for_doctor(self, branch_id: str, doctor_id: str) -> list[QueueEntry]:
+        stmt = select(QueueEntry).where(
+            QueueEntry.branch_id == branch_id,
+            QueueEntry.doctor_id == doctor_id,
+        )
+        rows = list(self.db.execute(stmt).scalars().all())
+        active: list[QueueEntry] = []
+        idx = 0
+        while idx < len(rows):
+            if rows[idx].queue_status in ("WAITING", "IN_CONSULTATION"):
+                active.append(rows[idx])
+            idx = idx + 1
+        return custom_sort_by_key(active, lambda q: q.queue_position, descending=False)
+
+
+class ConsultationRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def create(self, cons: Consultation) -> Consultation:
+        self.db.add(cons)
+        self.db.flush()
+        return cons
+
+    def get_by_id(self, consultation_id: str) -> Consultation | None:
+        return self.db.get(Consultation, consultation_id)
+
+    def get_by_appointment(self, appointment_id: str) -> Consultation | None:
+        stmt = select(Consultation).where(Consultation.appointment_id == appointment_id)
+        return self.db.execute(stmt).scalar_one_or_none()
+
+    def get_active_for_doctor(self, doctor_id: str) -> Consultation | None:
+        stmt = select(Consultation).where(Consultation.doctor_id == doctor_id)
+        rows = list(self.db.execute(stmt).scalars().all())
+        idx = 0
+        while idx < len(rows):
+            if rows[idx].status in ("IN_PROGRESS", "DELAYED"):
+                return rows[idx]
+            idx = idx + 1
+        return None
+
+    def list_by_patient(self, patient_id: str) -> list[Consultation]:
+        stmt = select(Consultation).where(Consultation.patient_id == patient_id)
+        rows = list(self.db.execute(stmt).scalars().all())
+        return custom_sort_by_key(rows, lambda c: c.started_at, descending=True)
+
+    def list_by_doctor(self, doctor_id: str) -> list[Consultation]:
+        stmt = select(Consultation).where(Consultation.doctor_id == doctor_id)
+        rows = list(self.db.execute(stmt).scalars().all())
+        return custom_sort_by_key(rows, lambda c: c.started_at, descending=True)
+
+    def list_all(self) -> list[Consultation]:
+        return list(self.db.execute(select(Consultation)).scalars().all())
+
+
+class NotificationRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def create(self, rec: NotificationRecord) -> NotificationRecord:
+        self.db.add(rec)
+        self.db.flush()
+        return rec
+
+    def list_for_user(self, user_id: str, patient_id: str | None = None) -> list[NotificationRecord]:
+        all_rows = list(self.db.execute(select(NotificationRecord)).scalars().all())
+        matches: list[NotificationRecord] = []
+        idx = 0
+        while idx < len(all_rows):
+            row = all_rows[idx]
+            if row.user_id == user_id or (patient_id is not None and row.patient_id == patient_id):
+                matches.append(row)
+            idx = idx + 1
+        return custom_sort_by_key(matches, lambda n: n.created_at, descending=True)
+
+
+class AuditLogRepository:
+    def __init__(self, db: Session) -> None:
+        self.db = db
+
+    def create(self, log: AuditLog) -> AuditLog:
+        self.db.add(log)
+        self.db.flush()
+        return log
+
+    def list_recent(self, entity_type: str | None = None, limit: int = 50) -> list[AuditLog]:
+        all_logs = list(self.db.execute(select(AuditLog)).scalars().all())
+        filtered: list[AuditLog] = []
+        idx = 0
+        while idx < len(all_logs):
+            if entity_type is None or all_logs[idx].entity_type == entity_type:
+                filtered.append(all_logs[idx])
+            idx = idx + 1
+        ordered = custom_sort_by_key(filtered, lambda a: a.created_at, descending=True)
+        if len(ordered) > limit:
+            trimmed: list[AuditLog] = []
+            pos = 0
+            while pos < limit:
+                trimmed.append(ordered[pos])
+                pos = pos + 1
+            return trimmed
+        return ordered

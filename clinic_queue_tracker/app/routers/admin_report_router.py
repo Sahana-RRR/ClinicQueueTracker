@@ -1,0 +1,120 @@
+"""Endpoints for Notifications, Rule Engine Sweeps, Reporting, and Audit Logs."""
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.dependencies import get_current_user, get_notification_service, require_roles
+from app.interfaces.notification_interface import INotificationService
+from app.models.domain_models import User
+from app.repositories.clinic_repositories import NotificationRepository, PatientRepository
+from app.schemas.api_schemas import NoShowSweepRequest
+from app.services.audit_service import AuditLogService
+from app.services.report_service import ReportService
+from app.services.rule_engine import RuleEngineService
+
+router = APIRouter(prefix="/api", tags=["Rules, Notifications, Reports & Audit"])
+
+
+@router.get("/notifications/me")
+def get_my_notifications(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    patient = PatientRepository(db).get_by_user_id(user.id)
+    pid = patient.id if patient is not None else None
+    rows = NotificationRepository(db).list_for_user(user.id, patient_id=pid)
+    out: list[dict] = []
+    idx = 0
+    while idx < len(rows):
+        n = rows[idx]
+        out.append(
+            {
+                "notificationId": n.id,
+                "type": n.notification_type,
+                "channel": n.channel,
+                "message": n.message,
+                "deliveryStatus": n.delivery_status,
+                "createdAt": n.created_at.isoformat(),
+            }
+        )
+        idx = idx + 1
+    return out
+
+
+@router.post("/admin/rules/no-show-sweep")
+def run_no_show_sweep(
+    req: NoShowSweepRequest,
+    db: Session = Depends(get_db),
+    staff: User = Depends(require_roles(["ADMIN", "RECEPTIONIST"])),
+    notifier: INotificationService = Depends(get_notification_service),
+):
+    return RuleEngineService(db, notifier).run_no_show_sweep(
+        actor_id=staff.id,
+        branch_id=req.branch_id,
+        reference_timestamp=req.reference_timestamp,
+    )
+
+
+@router.post("/admin/rules/detect-delays")
+def run_delay_detection(
+    db: Session = Depends(get_db),
+    staff: User = Depends(require_roles(["ADMIN", "RECEPTIONIST", "DOCTOR"])),
+    notifier: INotificationService = Depends(get_notification_service),
+):
+    return RuleEngineService(db, notifier).detect_overtime_consultations(actor_id=staff.id)
+
+
+@router.get("/reports/daily")
+def get_daily_report(
+    date: str = Query(),
+    branch_id: str | None = Query(default=None, alias="branchId"),
+    db: Session = Depends(get_db),
+    _staff: User = Depends(require_roles(["ADMIN", "DOCTOR", "RECEPTIONIST"])),
+):
+    return ReportService(db).get_daily_report(date, branch_id=branch_id)
+
+
+@router.get("/reports/doctors/performance")
+def get_doctor_performance(
+    db: Session = Depends(get_db),
+    _staff: User = Depends(require_roles(["ADMIN"])),
+):
+    return ReportService(db).get_doctor_performance()
+
+
+@router.get("/reports/follow-ups")
+def get_follow_up_compliance_report(
+    db: Session = Depends(get_db),
+    _staff: User = Depends(require_roles(["ADMIN", "DOCTOR", "RECEPTIONIST"])),
+):
+    return ReportService(db).get_follow_up_compliance_report()
+
+
+@router.get("/audit-logs")
+def get_audit_logs(
+    entity_type: str | None = Query(default=None, alias="entityType"),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_roles(["ADMIN"])),
+):
+    rows = AuditLogService(db).list_recent(entity_type=entity_type, limit=limit)
+    out: list[dict] = []
+    idx = 0
+    while idx < len(rows):
+        a = rows[idx]
+        out.append(
+            {
+                "auditId": a.id,
+                "actorUserId": a.actor_user_id,
+                "action": a.action,
+                "entityType": a.entity_type,
+                "entityId": a.entity_id,
+                "previousValue": a.previous_value,
+                "newValue": a.new_value,
+                "reason": a.reason,
+                "createdAt": a.created_at.isoformat(),
+            }
+        )
+        idx = idx + 1
+    return out

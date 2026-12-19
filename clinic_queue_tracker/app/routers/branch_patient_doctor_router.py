@@ -1,0 +1,257 @@
+"""Endpoints for Branches, Patients, and Doctors."""
+
+from fastapi import APIRouter, Depends, Query, status
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.dependencies import get_current_user, require_roles
+from app.models.domain_models import User
+from app.repositories.clinic_repositories import PatientRepository
+from app.schemas.api_schemas import (
+    BranchCreate,
+    BranchSettingsUpdate,
+    DoctorAvailabilityUpdate,
+    DoctorBreakCreate,
+    DoctorCreate,
+    DoctorScheduleCreate,
+    PatientCreate,
+    PatientUpdate,
+)
+from app.services.branch_patient_doctor_service import BranchService, DoctorService, PatientService
+from app.utils.exceptions import ForbiddenError
+
+router = APIRouter(prefix="/api", tags=["Branches, Patients & Doctors"])
+
+
+# --- Branches ---
+@router.post("/branches", status_code=status.HTTP_201_CREATED)
+def create_branch(
+    req: BranchCreate,
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_roles(["ADMIN"])),
+):
+    return BranchService(db).create_branch(req)
+
+
+@router.get("/branches")
+def list_branches(db: Session = Depends(get_db)):
+    branches = BranchService(db).list_branches()
+    out: list[dict] = []
+    idx = 0
+    while idx < len(branches):
+        b = branches[idx]
+        out.append(
+            {
+                "branchId": b.id,
+                "branchCode": b.branch_code,
+                "branchName": b.branch_name,
+                "address": b.address,
+                "isActive": b.is_active,
+            }
+        )
+        idx = idx + 1
+    return out
+
+
+@router.put("/branches/{branch_id}/settings")
+def update_branch_settings(
+    branch_id: str,
+    req: BranchSettingsUpdate,
+    db: Session = Depends(get_db),
+    _admin: User = Depends(require_roles(["ADMIN"])),
+):
+    cfg = BranchService(db).update_settings(branch_id, req)
+    return {
+        "branchId": cfg.branch_id,
+        "noShowGraceMins": cfg.no_show_grace_mins,
+        "earlyCheckinWindowMins": cfg.early_checkin_window_mins,
+        "cancelCutoffMins": cfg.cancel_cutoff_mins,
+        "crossBranchTravelBufferMins": cfg.cross_branch_travel_buffer_mins,
+    }
+
+
+# --- Patients ---
+@router.post("/patients", status_code=status.HTTP_201_CREATED)
+def create_patient(
+    req: PatientCreate,
+    db: Session = Depends(get_db),
+    staff: User = Depends(require_roles(["ADMIN", "RECEPTIONIST"])),
+):
+    p = PatientService(db).register_patient(req, actor_id=staff.id)
+    return {"patientId": p.id, "fullName": p.full_name, "phone": p.phone, "email": p.email}
+
+
+@router.get("/patients")
+def search_patients(
+    query: str = Query(default=""),
+    db: Session = Depends(get_db),
+    _staff: User = Depends(require_roles(["ADMIN", "RECEPTIONIST", "DOCTOR"])),
+):
+    matches = PatientService(db).search_patients(query)
+    out: list[dict] = []
+    idx = 0
+    while idx < len(matches):
+        p = matches[idx]
+        out.append(
+            {
+                "patientId": p.id,
+                "fullName": p.full_name,
+                "age": p.age,
+                "phone": p.phone,
+                "email": p.email,
+            }
+        )
+        idx = idx + 1
+    return out
+
+
+@router.get("/patients/{patient_id}")
+def get_patient(
+    patient_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role == "PATIENT":
+        own = PatientRepository(db).get_by_user_id(user.id)
+        if own is None or own.id != patient_id:
+            raise ForbiddenError("Patients can only view their own profile", "FORBIDDEN")
+    p = PatientService(db).get_patient(patient_id)
+    return {
+        "patientId": p.id,
+        "fullName": p.full_name,
+        "age": p.age,
+        "phone": p.phone,
+        "email": p.email,
+        "allowNonessentialNotifications": p.allow_nonessential_notifications,
+    }
+
+
+@router.put("/patients/{patient_id}")
+def update_patient(
+    patient_id: str,
+    req: PatientUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role == "PATIENT":
+        own = PatientRepository(db).get_by_user_id(user.id)
+        if own is None or own.id != patient_id:
+            raise ForbiddenError("Patients can only update their own profile", "FORBIDDEN")
+    p = PatientService(db).update_patient(patient_id, req, actor_id=user.id)
+    return {
+        "patientId": p.id,
+        "fullName": p.full_name,
+        "phone": p.phone,
+        "email": p.email,
+        "allowNonessentialNotifications": p.allow_nonessential_notifications,
+    }
+
+
+@router.get("/patients/{patient_id}/history")
+def get_patient_history(
+    patient_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if user.role == "PATIENT":
+        own = PatientRepository(db).get_by_user_id(user.id)
+        if own is None or own.id != patient_id:
+            raise ForbiddenError("Patients can only view their own history", "FORBIDDEN")
+    return PatientService(db).get_history(patient_id)
+
+
+# --- Doctors ---
+@router.post("/doctors", status_code=status.HTTP_201_CREATED)
+def register_doctor(
+    req: DoctorCreate,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_roles(["ADMIN"])),
+):
+    return DoctorService(db).register_doctor(req, actor_id=admin.id)
+
+
+@router.get("/doctors")
+def list_doctors(
+    specialization: str | None = None,
+    available: bool = False,
+    branch_id: str | None = Query(default=None, alias="branchId"),
+    db: Session = Depends(get_db),
+):
+    docs = DoctorService(db).list_doctors(
+        specialization=specialization, available_only=available, branch_id=branch_id
+    )
+    out: list[dict] = []
+    idx = 0
+    while idx < len(docs):
+        d = docs[idx]
+        out.append(
+            {
+                "doctorId": d.id,
+                "fullName": d.full_name,
+                "specialization": d.specialization,
+                "consultationDurationMins": d.consultation_duration_mins,
+                "availabilityStatus": d.availability_status,
+                "isActive": d.is_active,
+            }
+        )
+        idx = idx + 1
+    return out
+
+
+@router.post("/doctors/{doctor_id}/schedules", status_code=status.HTTP_201_CREATED)
+def add_doctor_schedule(
+    doctor_id: str,
+    req: DoctorScheduleCreate,
+    db: Session = Depends(get_db),
+    staff: User = Depends(require_roles(["ADMIN", "DOCTOR"])),
+):
+    s = DoctorService(db).add_schedule(doctor_id, req, actor_id=staff.id)
+    return {
+        "scheduleId": s.id,
+        "doctorId": s.doctor_id,
+        "branchId": s.branch_id,
+        "dayOfWeek": s.day_of_week,
+        "startTime": s.start_time,
+        "endTime": s.end_time,
+    }
+
+
+@router.post("/doctors/{doctor_id}/breaks", status_code=status.HTTP_201_CREATED)
+def add_doctor_break(
+    doctor_id: str,
+    req: DoctorBreakCreate,
+    db: Session = Depends(get_db),
+    staff: User = Depends(require_roles(["ADMIN", "DOCTOR"])),
+):
+    lv = DoctorService(db).add_leave_break(doctor_id, req, actor_id=staff.id)
+    return {"leaveId": lv.id, "doctorId": lv.doctor_id, "leaveDate": lv.leave_date}
+
+
+@router.patch("/doctors/{doctor_id}/availability")
+def update_doctor_availability(
+    doctor_id: str,
+    req: DoctorAvailabilityUpdate,
+    db: Session = Depends(get_db),
+    staff: User = Depends(require_roles(["ADMIN", "DOCTOR"])),
+):
+    return DoctorService(db).update_availability(doctor_id, req, actor_id=staff.id)
+
+
+@router.delete("/doctors/{doctor_id}")
+def deactivate_doctor(
+    doctor_id: str,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_roles(["ADMIN"])),
+):
+    return DoctorService(db).deactivate_doctor(doctor_id, actor_id=admin.id)
+
+
+@router.get("/doctors/{doctor_id}/slots")
+def get_doctor_slots(
+    doctor_id: str,
+    branch_id: str = Query(alias="branchId"),
+    date: str = Query(),
+    db: Session = Depends(get_db),
+):
+    slots = DoctorService(db).get_available_slots(doctor_id, branch_id, date)
+    return {"doctorId": doctor_id, "branchId": branch_id, "date": date, "availableSlots": slots}
