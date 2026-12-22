@@ -32,6 +32,7 @@ class WaitingTimeService:
         doctor_id: str,
         notify_threshold_mins: int | None = None,
         reference_time: datetime | None = None,
+        previous_positions: dict[str, int] | None = None,
     ) -> list[dict]:
         now = reference_time if reference_time is not None else datetime.now(timezone.utc).replace(tzinfo=None)
         waiting = self.queue_repo.get_waiting_for_doctor(branch_id, doctor_id)
@@ -44,6 +45,11 @@ class WaitingTimeService:
             if elapsed_mins < 0:
                 elapsed_mins = 0
             projected_total = active_cons.expected_duration_mins + active_cons.delay_mins
+            if elapsed_mins > projected_total:
+                overrun = elapsed_mins - projected_total
+                active_cons.delay_mins = active_cons.delay_mins + overrun
+                active_cons.status = "DELAYED"
+                projected_total = active_cons.expected_duration_mins + active_cons.delay_mins
             raw_remaining = projected_total - elapsed_mins
             active_remaining = clamp_positive_floor(raw_remaining, 3)
 
@@ -58,14 +64,20 @@ class WaitingTimeService:
         idx = 0
         while idx < len(deltas):
             entry, prev_wait = deltas[idx]
+            prev_pos = (
+                previous_positions.get(entry.id)
+                if previous_positions is not None
+                else None
+            )
+            position_changed = prev_pos is not None and prev_pos != entry.queue_position
             last_notified = entry.last_notified_wait_mins
             should_notify = False
             if last_notified is None:
-                should_notify = False
+                should_notify = position_changed
                 entry.last_notified_wait_mins = entry.estimated_wait_mins
             else:
                 diff = custom_abs(entry.estimated_wait_mins - last_notified)
-                if diff >= threshold:
+                if diff >= threshold or position_changed:
                     should_notify = True
                     entry.last_notified_wait_mins = entry.estimated_wait_mins
 

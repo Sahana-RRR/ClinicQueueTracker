@@ -15,6 +15,7 @@ from app.schemas.api_schemas import (
     CheckInRequest,
     FollowUpBookRequest,
     FollowUpCreate,
+    FollowUpExtendRequest,
     FollowUpStatusUpdate,
     TransferBranchRequest,
 )
@@ -218,3 +219,21 @@ def update_follow_up_status(
         follow_up_id, req, actor_id=user.id, actor_role=user.role
     )
     return {"followUpId": rec.id, "status": rec.status}
+
+
+@router.patch("/follow-ups/{follow_up_id}/extend")
+def extend_follow_up_validity(
+    follow_up_id: str,
+    req: FollowUpExtendRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    notifier: INotificationService = Depends(get_notification_service),
+):
+    rec = FollowUpService(db, notifier).extend_validity(
+        follow_up_id, req, actor_id=user.id, actor_role=user.role
+    )
+    return {
+        "followUpId": rec.id,
+        "status": rec.status,
+        "validUntilDate": rec.valid_until_date,
+    }

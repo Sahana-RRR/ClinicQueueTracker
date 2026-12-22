@@ -4,9 +4,10 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.dependencies import get_current_user, get_notification_service
+from app.dependencies import get_current_user, get_notification_service, require_roles
 from app.interfaces.notification_interface import INotificationService
 from app.models.domain_models import User
+from app.repositories.clinic_repositories import AppointmentRepository, PatientRepository
 from app.schemas.api_schemas import (
     ConsultationCompleteRequest,
     ConsultationCorrectRequest,
@@ -16,10 +17,12 @@ from app.schemas.api_schemas import (
     ManualReorderRequest,
     PriorityUpdateRequest,
     QueueLeaveRequest,
+    TransitDelayRequest,
     WalkInRequest,
 )
 from app.services.consultation_service import ConsultationService
 from app.services.queue_service import QueueManagementService
+from app.utils.exceptions import ForbiddenError, NotFoundError
 
 router = APIRouter(prefix="/api", tags=["Queue & Consultations"])
 
@@ -98,19 +101,37 @@ def get_doctor_queue(
     doctor_id: str,
     branch_id: str = Query(alias="branchId"),
     db: Session = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    _staff: User = Depends(require_roles(["ADMIN", "RECEPTIONIST", "DOCTOR"])),
     notifier: INotificationService = Depends(get_notification_service),
 ):
     return QueueManagementService(db, notifier).get_doctor_queue(branch_id, doctor_id)
+
+
+@router.post("/doctors/{doctor_id}/transit-delay")
+def record_doctor_transit_delay(
+    doctor_id: str,
+    req: TransitDelayRequest,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+    notifier: INotificationService = Depends(get_notification_service),
+):
+    return QueueManagementService(db, notifier).record_transit_delay(doctor_id, req, actor=user)
 
 
 @router.get("/appointments/{appointment_id}/queue-status")
 def get_appointment_queue_status(
     appointment_id: str,
     db: Session = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
     notifier: INotificationService = Depends(get_notification_service),
 ):
+    if user.role == "PATIENT":
+        appt = AppointmentRepository(db).get_by_id(appointment_id)
+        if appt is None:
+            raise NotFoundError("Appointment not found", "APPOINTMENT_NOT_FOUND")
+        own = PatientRepository(db).get_by_user_id(user.id)
+        if own is None or own.id != appt.patient_id:
+            raise ForbiddenError("Patients can only track their own appointment queue status", "FORBIDDEN")
     return QueueManagementService(db, notifier).get_appointment_queue_status(appointment_id)
 
 

@@ -10,7 +10,10 @@ class Settings:
 
     def __init__(self) -> None:
         self._load_env_file(".env")
-        self.database_url: str = os.environ.get("DATABASE_URL", "sqlite:///./clinic_tracker.db")
+        self.database_url: str = os.environ.get(
+            "DATABASE_URL",
+            "postgresql+psycopg://postgres:postgres@localhost:5432/clinic_tracker",
+        )
         self.jwt_secret_key: str = os.environ.get(
             "JWT_SECRET_KEY", "dev-clinic-queue-secret-key-2026-change-me"
         )

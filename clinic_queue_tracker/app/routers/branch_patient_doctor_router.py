@@ -4,10 +4,12 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.dependencies import get_current_user, require_roles
+from app.dependencies import get_current_user, get_notification_service, require_roles
+from app.interfaces.notification_interface import INotificationService
 from app.models.domain_models import User
 from app.repositories.clinic_repositories import PatientRepository
 from app.schemas.api_schemas import (
+    BranchCloseRequest,
     BranchCreate,
     BranchSettingsUpdate,
     DoctorAvailabilityUpdate,
@@ -68,6 +70,17 @@ def update_branch_settings(
         "cancelCutoffMins": cfg.cancel_cutoff_mins,
         "crossBranchTravelBufferMins": cfg.cross_branch_travel_buffer_mins,
     }
+
+
+@router.post("/branches/{branch_id}/close")
+def close_branch(
+    branch_id: str,
+    req: BranchCloseRequest,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_roles(["ADMIN"])),
+    notifier: INotificationService = Depends(get_notification_service),
+):
+    return BranchService(db).close_branch(branch_id, req, actor_id=admin.id, notifier=notifier)
 
 
 # --- Patients ---
@@ -233,8 +246,9 @@ def update_doctor_availability(
     req: DoctorAvailabilityUpdate,
     db: Session = Depends(get_db),
     staff: User = Depends(require_roles(["ADMIN", "DOCTOR"])),
+    notifier: INotificationService = Depends(get_notification_service),
 ):
-    return DoctorService(db).update_availability(doctor_id, req, actor_id=staff.id)
+    return DoctorService(db, notifier=notifier).update_availability(doctor_id, req, actor_id=staff.id)
 
 
 @router.delete("/doctors/{doctor_id}")

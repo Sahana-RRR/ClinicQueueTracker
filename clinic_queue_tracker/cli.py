@@ -2,6 +2,8 @@
 
 import sys
 
+from pydantic import ValidationError
+
 from app.database import Base, SessionLocal, engine
 from app.models.domain_models import User
 from app.repositories.clinic_repositories import (
@@ -36,6 +38,19 @@ def get_notifier(db):
 
 def prompt_input(label: str) -> str:
     return custom_trim(input(label))
+
+
+def print_validation_errors(prefix: str, exc: ValidationError) -> None:
+    errs = exc.errors()
+    print(f"[{prefix}] Please fix the following:")
+    idx = 0
+    while idx < len(errs):
+        err = errs[idx]
+        loc = err.get("loc", ())
+        field = str(loc[0]) if len(loc) > 0 else "input"
+        msg = err.get("msg", "Invalid value")
+        print(f"  - {field}: {msg}")
+        idx = idx + 1
 
 
 def run_admin_menu(db, user: User) -> None:
@@ -260,19 +275,26 @@ def main() -> None:
                         run_receptionist_menu(db, user)
                     else:
                         run_patient_menu(db, user)
+                except ValidationError as exc:
+                    print_validation_errors("LOGIN FAILED", exc)
                 except AppException as exc:
                     print(f"[LOGIN FAILED] {exc.message}")
             elif choice == "2":
                 name = prompt_input("Full Name: ")
                 email = prompt_input("Email: ")
                 pw = prompt_input("Password (min 6 chars): ")
-                phone = prompt_input("Phone: ")
-                age = int(prompt_input("Age: "))
+                phone = prompt_input("Phone (10 digits, e.g. 9876543210 or +919876543210): ")
+                age_raw = prompt_input("Age: ")
                 try:
+                    age = int(age_raw)
                     res = AuthService(db).register(
                         RegisterRequest(name=name, email=email, password=pw, phone=phone, age=age)
                     )
                     print("Registered:", res)
+                except ValidationError as exc:
+                    print_validation_errors("SIGN UP FAILED", exc)
+                except ValueError:
+                    print("[SIGN UP FAILED] Age must be a valid number.")
                 except AppException as exc:
                     print(f"[SIGN UP FAILED] {exc.message}")
             elif choice == "3":

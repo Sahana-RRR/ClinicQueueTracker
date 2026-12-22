@@ -3,6 +3,7 @@
 from datetime import datetime
 from sqlalchemy.orm import Session
 
+from app.interfaces.notification_interface import INotificationService, NotificationPayload
 from app.models.domain_models import (
     Branch,
     ClinicSettings,
@@ -19,9 +20,11 @@ from app.repositories.clinic_repositories import (
     DoctorRepository,
     FollowUpRepository,
     PatientRepository,
+    QueueRepository,
     UserRepository,
 )
 from app.schemas.api_schemas import (
+    BranchCloseRequest,
     BranchCreate,
     BranchSettingsUpdate,
     DoctorAvailabilityUpdate,
@@ -47,6 +50,9 @@ class BranchService:
     def __init__(self, db: Session) -> None:
         self.db = db
         self.repo = BranchRepository(db)
+        self.appt_repo = AppointmentRepository(db)
+        self.queue_repo = QueueRepository(db)
+        self.audit = AuditLogService(db)
 
     def create_branch(self, req: BranchCreate) -> dict:
         existing = self.repo.get_by_code(req.branch_code)
@@ -112,6 +118,86 @@ class BranchService:
         self.db.commit()
         self.db.refresh(cfg)
         return cfg
+
+    def close_branch(
+        self,
+        branch_id: str,
+        req: BranchCloseRequest,
+        actor_id: str,
+        notifier: INotificationService | None = None,
+    ) -> dict:
+        branch = self.repo.get_by_id(branch_id)
+        if branch is None:
+            raise NotFoundError("Branch not found", "BRANCH_NOT_FOUND")
+        if not branch.is_active:
+            raise ConflictError("Branch is already closed", "BRANCH_ALREADY_CLOSED")
+
+        alt_branch_name = ""
+        if req.target_branch_id is not None:
+            if req.target_branch_id == branch_id:
+                raise BadRequestError("Alternate branch must differ from closed branch", "SAME_BRANCH")
+            alt_branch = self.repo.get_by_id(req.target_branch_id)
+            if alt_branch is None or not alt_branch.is_active:
+                raise NotFoundError("Alternate branch not found or inactive", "BRANCH_NOT_FOUND")
+            alt_branch_name = alt_branch.branch_name
+
+        branch.is_active = False
+        active_appts = self.appt_repo.list_active_by_branch(branch_id)
+        flagged_count = 0
+        removed_from_queue = 0
+        idx = 0
+        while idx < len(active_appts):
+            appt = active_appts[idx]
+            appt.status = "REQUIRES_REASSIGNMENT"
+            flagged_count = flagged_count + 1
+            q_entry = self.queue_repo.get_by_appointment(appt.id)
+            if q_entry is not None and q_entry.queue_status == "WAITING":
+                q_entry.queue_status = "REMOVED"
+                q_entry.queue_position = 0
+                q_entry.estimated_wait_mins = 0
+                removed_from_queue = removed_from_queue + 1
+            if notifier is not None:
+                alt_note = (
+                    f" You may transfer to {alt_branch_name}."
+                    if alt_branch_name != ""
+                    else " Please contact reception to transfer to another branch."
+                )
+                notifier.send(
+                    NotificationPayload(
+                        notification_type="BRANCH_CLOSED_REASSIGNMENT",
+                        patient_id=appt.patient_id,
+                        message=(
+                            f"{branch.branch_name} is temporarily closed ({req.reason}). "
+                            f"Your appointment {appt.appointment_code} requires reassignment."
+                            + alt_note
+                        ),
+                        is_essential=True,
+                    )
+                )
+            idx = idx + 1
+
+        self.audit.record(
+            actor_id,
+            "BRANCH_CLOSED",
+            "BRANCH",
+            branch.id,
+            previous_value={"isActive": True},
+            new_value={
+                "isActive": False,
+                "flaggedAppointments": flagged_count,
+                "removedFromQueue": removed_from_queue,
+                "suggestedAlternateBranchId": req.target_branch_id,
+            },
+            reason=req.reason,
+        )
+        self.db.commit()
+        return {
+            "branchId": branch.id,
+            "isActive": False,
+            "flaggedAppointments": flagged_count,
+            "removedFromQueue": removed_from_queue,
+            "suggestedAlternateBranchId": req.target_branch_id,
+        }
 
 
 class PatientService:
@@ -258,12 +344,14 @@ class PatientService:
 
 
 class DoctorService:
-    def __init__(self, db: Session) -> None:
+    def __init__(self, db: Session, notifier: INotificationService | None = None) -> None:
         self.db = db
+        self.notifier = notifier
         self.doc_repo = DoctorRepository(db)
         self.user_repo = UserRepository(db)
         self.branch_repo = BranchRepository(db)
         self.appt_repo = AppointmentRepository(db)
+        self.queue_repo = QueueRepository(db)
         self.audit = AuditLogService(db)
 
     def register_doctor(self, req: DoctorCreate, actor_id: str) -> dict:
@@ -379,6 +467,7 @@ class DoctorService:
         doc.availability_status = req.availability_status
 
         flagged_count = 0
+        removed_from_queue_count = 0
         if req.availability_status == "UNAVAILABLE":
             appts = self.appt_repo.list_by_doctor(doctor_id)
             idx = 0
@@ -391,6 +480,25 @@ class DoctorService:
                 ):
                     a.status = "REQUIRES_REASSIGNMENT"
                     flagged_count = flagged_count + 1
+                    q_entry = self.queue_repo.get_by_appointment(a.id)
+                    if q_entry is not None and q_entry.queue_status == "WAITING":
+                        q_entry.queue_status = "REMOVED"
+                        q_entry.queue_position = 0
+                        q_entry.estimated_wait_mins = 0
+                        removed_from_queue_count = removed_from_queue_count + 1
+                    if self.notifier is not None:
+                        self.notifier.send(
+                            NotificationPayload(
+                                notification_type="DOCTOR_UNAVAILABLE_REASSIGNMENT",
+                                patient_id=a.patient_id,
+                                message=(
+                                    f"{doc.full_name} is temporarily unavailable. Your appointment "
+                                    f"{a.appointment_code} ({a.appointment_date} {a.appointment_time}) "
+                                    "requires reassignment or rebooking."
+                                ),
+                                is_essential=True,
+                            )
+                        )
                 idx = idx + 1
 
         self.audit.record(
@@ -407,6 +515,7 @@ class DoctorService:
             "doctorId": doc.id,
             "availabilityStatus": doc.availability_status,
             "flaggedAppointments": flagged_count,
+            "removedFromQueue": removed_from_queue_count,
         }
 
     def deactivate_doctor(self, doctor_id: str, actor_id: str) -> dict:

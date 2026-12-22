@@ -108,9 +108,24 @@ class ReportService:
             d_idx = d_idx + 1
         return report
 
-    def get_follow_up_compliance_report(self) -> dict:
+    def get_follow_up_compliance_report(
+        self, from_date: str | None = None, to_date: str | None = None
+    ) -> dict:
         all_fu = self.fu_repo.list_all()
-        total = len(all_fu)
+        filtered_fu = []
+        f_idx = 0
+        while f_idx < len(all_fu):
+            fu = all_fu[f_idx]
+            if from_date is not None and fu.recommended_date < from_date:
+                f_idx = f_idx + 1
+                continue
+            if to_date is not None and fu.recommended_date > to_date:
+                f_idx = f_idx + 1
+                continue
+            filtered_fu.append(fu)
+            f_idx = f_idx + 1
+
+        total = len(filtered_fu)
         recommended = 0
         booked = 0
         completed = 0
@@ -118,8 +133,8 @@ class ReportService:
         not_required = 0
 
         idx = 0
-        while idx < len(all_fu):
-            st = all_fu[idx].status
+        while idx < len(filtered_fu):
+            st = filtered_fu[idx].status
             if st in ("RECOMMENDED", "PENDING"):
                 recommended = recommended + 1
             elif st == "BOOKED":
@@ -138,6 +153,8 @@ class ReportService:
             compliance_pct = round((float(completed) / float(eligible_denominator)) * 100.0, 2)
 
         return {
+            "fromDate": from_date,
+            "toDate": to_date,
             "totalRecommendations": total,
             "pendingOrRecommended": recommended,
             "booked": booked,

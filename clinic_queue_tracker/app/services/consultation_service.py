@@ -82,9 +82,16 @@ class ConsultationService:
 
         # Re-number remaining waiting patients and recalculate wait times
         remaining = self.queue_repo.get_waiting_for_doctor(branch_id, doctor_id)
+        prev_positions: dict[str, int] = {}
+        p_idx = 0
+        while p_idx < len(remaining):
+            prev_positions[remaining[p_idx].id] = remaining[p_idx].queue_position
+            p_idx = p_idx + 1
         pq = CustomPriorityQueue()
         pq.load_entries(remaining)
-        self.wait_service.recalculate_doctor_queue(branch_id, doctor_id, reference_time=now)
+        self.wait_service.recalculate_doctor_queue(
+            branch_id, doctor_id, reference_time=now, previous_positions=prev_positions
+        )
 
         # Retrieve previous consultation history & linked follow-up context for the doctor
         past_consultations = self.cons_repo.list_by_patient(next_entry.patient_id)

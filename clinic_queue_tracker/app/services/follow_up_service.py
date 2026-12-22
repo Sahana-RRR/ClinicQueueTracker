@@ -12,7 +12,7 @@ from app.repositories.clinic_repositories import (
     FollowUpRepository,
     PatientRepository,
 )
-from app.schemas.api_schemas import FollowUpCreate, FollowUpStatusUpdate
+from app.schemas.api_schemas import FollowUpCreate, FollowUpExtendRequest, FollowUpStatusUpdate
 from app.services.audit_service import AuditLogService
 from app.utils.exceptions import BadRequestError, ConflictError, ForbiddenError, NotFoundError
 
@@ -46,6 +46,32 @@ class FollowUpService:
             )
 
         target_branch = req.preferred_branch_id if req.preferred_branch_id is not None else cons.branch_id
+        branch_obj = self.branch_repo.get_by_id(target_branch)
+        if branch_obj is None:
+            raise NotFoundError("Preferred branch not found", "BRANCH_NOT_FOUND")
+
+        target_doctor_id = cons.doctor_id
+        target_doctor_name = ""
+        if req.recommended_doctor_id is not None:
+            target_doc = self.doc_repo.get_by_id(req.recommended_doctor_id)
+            if target_doc is None or not target_doc.is_active:
+                raise NotFoundError("Referred doctor not found or inactive", "DOCTOR_NOT_FOUND")
+            target_doctor_id = target_doc.id
+            target_doctor_name = target_doc.full_name
+        elif req.target_specialization is not None:
+            specialists = self.doc_repo.list_doctors(
+                specialization=req.target_specialization,
+                available_only=False,
+                branch_id=target_branch,
+            )
+            if len(specialists) == 0:
+                raise ConflictError(
+                    f"No active {req.target_specialization} specialist found at target branch",
+                    "NO_SPECIALIST_AT_TARGET_BRANCH",
+                )
+            target_doctor_id = specialists[0].id
+            target_doctor_name = specialists[0].full_name
+
         cfg = self.branch_repo.get_settings(target_branch)
         validity_days = cfg.follow_up_validity_days if cfg is not None else 90
 
@@ -55,7 +81,7 @@ class FollowUpService:
         rec = FollowUpRecommendation(
             original_consultation_id=cons.id,
             patient_id=cons.patient_id,
-            recommended_doctor_id=cons.doctor_id,
+            recommended_doctor_id=target_doctor_id,
             preferred_branch_id=target_branch,
             recommended_date=req.recommended_date,
             valid_until_date=valid_until,
@@ -63,18 +89,32 @@ class FollowUpService:
             status="RECOMMENDED",
         )
         self.fu_repo.create(rec)
+        is_referral = target_doctor_id != cons.doctor_id or target_branch != cons.branch_id
+        audit_action = "FOLLOW_UP_CROSS_BRANCH_REFERRAL" if is_referral else "FOLLOW_UP_RECOMMENDED"
         self.audit.record(
             actor_id,
-            "FOLLOW_UP_RECOMMENDED",
+            audit_action,
             "FOLLOW_UP",
             rec.id,
-            new_value={"recommendedDate": rec.recommended_date, "consultationId": cons.id},
+            new_value={
+                "recommendedDate": rec.recommended_date,
+                "consultationId": cons.id,
+                "recommendedDoctorId": target_doctor_id,
+                "preferredBranchId": target_branch,
+                "isReferral": is_referral,
+            },
         )
+        notif_msg = f"Follow-up recommended on {req.recommended_date}. Notes: {req.notes}"
+        if is_referral and target_doctor_name != "":
+            notif_msg = (
+                f"Internal referral follow-up recommended with {target_doctor_name} at "
+                f"{branch_obj.branch_name} on {req.recommended_date}. Notes: {req.notes}"
+            )
         self.notifier.send(
             NotificationPayload(
                 notification_type="FOLLOW_UP_RECOMMENDED",
                 patient_id=cons.patient_id,
-                message=f"Follow-up recommended on {req.recommended_date}. Notes: {req.notes}",
+                message=notif_msg,
                 is_essential=False,
             )
         )
@@ -108,6 +148,51 @@ class FollowUpService:
             previous_value=prev,
             new_value=req.status,
             reason=req.reason,
+        )
+        self.db.commit()
+        self.db.refresh(rec)
+        return rec
+
+    def extend_validity(
+        self, follow_up_id: str, req: FollowUpExtendRequest, actor_id: str, actor_role: str
+    ) -> FollowUpRecommendation:
+        if actor_role not in ("DOCTOR", "ADMIN"):
+            raise ForbiddenError("Only DOCTOR or ADMIN can extend follow-up validity", "FORBIDDEN")
+
+        rec = self.fu_repo.get_by_id(follow_up_id)
+        if rec is None:
+            raise NotFoundError("Follow-up recommendation not found", "FOLLOW_UP_NOT_FOUND")
+        if rec.status in ("COMPLETED", "NOT_REQUIRED", "CANCELLED"):
+            raise ConflictError(
+                f"Cannot extend follow-up in {rec.status} status", "FOLLOW_UP_CLOSED"
+            )
+
+        new_dt = datetime.strptime(req.new_valid_until_date, "%Y-%m-%d").date()
+        current_dt = datetime.strptime(rec.valid_until_date, "%Y-%m-%d").date()
+        if new_dt <= current_dt:
+            raise BadRequestError(
+                f"New validity date must be after current valid_until_date ({rec.valid_until_date})",
+                "INVALID_VALIDITY_EXTENSION",
+            )
+
+        prev = rec.valid_until_date
+        rec.valid_until_date = req.new_valid_until_date
+        self.audit.record(
+            actor_id,
+            "FOLLOW_UP_VALIDITY_EXTENDED",
+            "FOLLOW_UP",
+            rec.id,
+            previous_value=prev,
+            new_value=req.new_valid_until_date,
+            reason=req.reason,
+        )
+        self.notifier.send(
+            NotificationPayload(
+                notification_type="FOLLOW_UP_EXTENDED",
+                patient_id=rec.patient_id,
+                message=f"Your follow-up recommendation validity has been extended to {rec.valid_until_date}.",
+                is_essential=False,
+            )
         )
         self.db.commit()
         self.db.refresh(rec)

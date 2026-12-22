@@ -177,6 +177,10 @@ class AppointmentService:
         rec = self.fu_repo.get_by_id(follow_up_id)
         if rec is None:
             raise NotFoundError("Follow-up recommendation not found", "FOLLOW_UP_NOT_FOUND")
+        if actor.role == "PATIENT":
+            own = self.patient_repo.get_by_user_id(actor.id)
+            if own is None or own.id != rec.patient_id:
+                raise ForbiddenError("Patients can only book their own follow-ups", "FORBIDDEN")
         if rec.status in ("COMPLETED", "NOT_REQUIRED", "CANCELLED"):
             raise ConflictError(
                 f"Cannot book follow-up in {rec.status} status", "FOLLOW_UP_CLOSED"
@@ -188,11 +192,19 @@ class AppointmentService:
             )
 
         target_doc_id = req.doctor_id if req.doctor_id is not None else rec.recommended_doctor_id
-        if target_doc_id != rec.recommended_doctor_id and not req.patient_approved_alternative_doctor:
-            raise ConflictError(
-                "Switching from recommended doctor requires explicit patient approval",
-                "ALTERNATIVE_DOCTOR_APPROVAL_REQUIRED",
-            )
+        if target_doc_id != rec.recommended_doctor_id:
+            if not req.patient_approved_alternative_doctor:
+                raise ConflictError(
+                    "Switching from recommended doctor requires explicit patient approval",
+                    "ALTERNATIVE_DOCTOR_APPROVAL_REQUIRED",
+                )
+            rec_doc = self.doc_service.get_doctor(rec.recommended_doctor_id)
+            alt_doc = self.doc_service.get_doctor(target_doc_id)
+            if custom_lowercase(alt_doc.specialization) != custom_lowercase(rec_doc.specialization):
+                raise ConflictError(
+                    f"Alternative doctor must match recommended specialization ({rec_doc.specialization})",
+                    "DIFFERENT_SPECIALIZATION",
+                )
 
         is_outside_window = req.appointment_date > rec.recommended_date
         appt = self.book_appointment(
@@ -338,6 +350,20 @@ class AppointmentService:
         if req.checkin_branch_id != appt.branch_id:
             booked_branch = self.branch_repo.get_by_id(appt.branch_id)
             branch_name = booked_branch.branch_name if booked_branch is not None else appt.branch_id
+            now_check = req.arrival_timestamp if req.arrival_timestamp is not None else self._now_naive()
+            slot_dt_check = datetime.strptime(f"{appt.appointment_date} {appt.appointment_time}", "%Y-%m-%d %H:%M")
+            cfg_check = self.branch_repo.get_settings(appt.branch_id)
+            grace_check = cfg_check.no_show_grace_mins if cfg_check is not None else 15
+            elapsed_check = (now_check - slot_dt_check).total_seconds() / 60.0
+            within_grace = elapsed_check <= grace_check
+            remaining_grace = int(grace_check - elapsed_check) if within_grace else 0
+            if remaining_grace < 0:
+                remaining_grace = 0
+            alt_slots: list[str] = []
+            if self.branch_repo.get_by_id(req.checkin_branch_id) is not None:
+                alt_slots = self.doc_service.get_available_slots(
+                    appt.doctor_id, req.checkin_branch_id, appt.appointment_date
+                )
             raise ConflictError(
                 f"Appointment is NOT valid at this branch; booked at '{branch_name}'. "
                 "Guide patient to booked branch or invoke transfer-branch.",
@@ -346,6 +372,10 @@ class AppointmentService:
                     "bookedBranchId": appt.branch_id,
                     "checkinBranchId": req.checkin_branch_id,
                     "appointmentId": appt.id,
+                    "withinGracePeriod": within_grace,
+                    "remainingGraceMins": remaining_grace,
+                    "guidedRedirectAvailable": within_grace,
+                    "suggestedAlternateBranchSlots": alt_slots,
                 },
             )
 
@@ -420,6 +450,14 @@ class AppointmentService:
         target_doc: Doctor | None = None
         if req.target_doctor_id is not None:
             target_doc = self.doc_service.get_doctor(req.target_doctor_id)
+            if not target_doc.is_active or target_doc.availability_status == "UNAVAILABLE":
+                raise ConflictError("Target doctor is unavailable", "DOCTOR_UNAVAILABLE")
+            target_schedules = self.doc_repo.get_schedules(target_doc.id, branch_id=req.target_branch_id)
+            if len(target_schedules) == 0:
+                raise ConflictError(
+                    "Target doctor does not have a schedule at the target branch",
+                    "DOCTOR_NOT_AT_TARGET_BRANCH",
+                )
         else:
             branch_docs = self.doc_repo.list_doctors(
                 specialization=orig_doc.specialization,
@@ -442,6 +480,28 @@ class AppointmentService:
             previous_value=orig_appt.branch_id,
             new_value=req.target_branch_id,
             reason=req.reason,
+        )
+        self.notifier.send(
+            NotificationPayload(
+                notification_type="APPOINTMENT_TRANSFERRED_OUT",
+                user_id=orig_doc.user_id,
+                message=(
+                    f"Appointment {orig_appt.appointment_code} ({orig_appt.appointment_date} "
+                    f"{orig_appt.appointment_time}) was transferred to another branch; slot released."
+                ),
+                is_essential=True,
+            )
+        )
+        self.notifier.send(
+            NotificationPayload(
+                notification_type="APPOINTMENT_TRANSFERRED",
+                patient_id=orig_appt.patient_id,
+                message=(
+                    f"Your appointment {orig_appt.appointment_code} has been transferred to branch "
+                    f"{req.target_branch_id} with {target_doc.full_name}."
+                ),
+                is_essential=True,
+            )
         )
 
         now = self._now_naive()

@@ -284,6 +284,17 @@ class AppointmentRepository:
             stmt = stmt.where(Appointment.branch_id == branch_id)
         return list(self.db.execute(stmt).scalars().all())
 
+    def list_active_by_branch(self, branch_id: str) -> list[Appointment]:
+        stmt = select(Appointment).where(Appointment.branch_id == branch_id)
+        rows = list(self.db.execute(stmt).scalars().all())
+        active: list[Appointment] = []
+        idx = 0
+        while idx < len(rows):
+            if rows[idx].status in ("SCHEDULED", "CHECKED_IN", "WAITING"):
+                active.append(rows[idx])
+            idx = idx + 1
+        return active
+
     def count_all(self) -> int:
         return len(list(self.db.execute(select(Appointment.id)).scalars().all()))
 

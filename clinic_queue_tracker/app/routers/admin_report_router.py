@@ -85,10 +85,14 @@ def get_doctor_performance(
 
 @router.get("/reports/follow-ups")
 def get_follow_up_compliance_report(
+    from_date: str | None = Query(default=None, alias="from"),
+    to_date: str | None = Query(default=None, alias="to"),
     db: Session = Depends(get_db),
     _staff: User = Depends(require_roles(["ADMIN", "DOCTOR", "RECEPTIONIST"])),
 ):
-    return ReportService(db).get_follow_up_compliance_report()
+    return ReportService(db).get_follow_up_compliance_report(
+        from_date=from_date, to_date=to_date
+    )
 
 
 @router.get("/audit-logs")
