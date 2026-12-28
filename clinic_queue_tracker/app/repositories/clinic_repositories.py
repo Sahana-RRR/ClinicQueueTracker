@@ -67,6 +67,10 @@ class UserRepository:
         stmt = select(User).where(User.email == email)
         return self.db.execute(stmt).scalar_one_or_none()
 
+    def list_by_role(self, role: str) -> list[User]:
+        stmt = select(User).where(User.role == role)
+        return list(self.db.execute(stmt).scalars().all())
+
 
 class PatientRepository:
     def __init__(self, db: Session) -> None:

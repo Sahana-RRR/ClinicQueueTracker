@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CareQueue — Clinic Appointment &amp; Queue Tracker</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
+    rel="stylesheet"
+  />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- AUTH VIEW -->
+  <section id="auth-view" class="auth-shell">
+    <div class="auth-hero">
+      <div class="brand-lockup light">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </div>
+        <div>
+          <span class="brand-name">CareQueue</span>
+          <span class="brand-sub">Multi-Branch Clinic Tracker</span>
+        </div>
+      </div>
+
+      <div class="hero-copy">
+        <h1>Appointment scheduling &amp; live queue orchestration.</h1>
+        <p>
+          One platform for patients, receptionists, doctors, and clinic administrators —
+          handling split-shift schedules, priority queues, dynamic wait times, branch transfers,
+          and complete follow-up lifecycles.
+        </p>
+      </div>
+
+      <div class="hero-features">
+        <div class="hero-chip">
+          <span class="dot live"></span>
+          <span>Live priority queue &amp; wait-time engine</span>
+        </div>
+        <div class="hero-chip">
+          <span class="dot teal"></span>
+          <span>Wrong-branch check-in protection &amp; atomic transfer</span>
+        </div>
+        <div class="hero-chip">
+          <span class="dot amber"></span>
+          <span>Independent follow-up tracking &amp; compliance reports</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="auth-panel">
+      <div class="auth-card">
+        <div class="segmented-tabs" role="tablist">
+          <button type="button" id="tab-login" class="tab-btn active" data-auth-tab="login">Sign In</button>
+          <button type="button" id="tab-signup" class="tab-btn" data-auth-tab="signup">Patient Sign Up</button>
+        </div>
+
+        <div id="auth-error" class="alert alert-error hidden" role="alert"></div>
+
+        <!-- Login Form -->
+        <form id="login-form" class="stack-md">
+          <div class="field">
+            <label for="login-email">Email Address</label>
+            <input id="login-email" type="email" placeholder="you@clinic.com" required autocomplete="email" />
+          </div>
+          <div class="field">
+            <label for="login-password">Password</label>
+            <input id="login-password" type="password" placeholder="Enter your password" required autocomplete="current-password" />
+          </div>
+          <button type="submit" class="btn btn-primary btn-block" id="login-submit">Sign In</button>
+        </form>
+
+        <!-- Patient Sign Up Form -->
+        <form id="signup-form" class="stack-md hidden">
+          <div class="field">
+            <label for="signup-name">Full Name</label>
+            <input id="signup-name" type="text" placeholder="e.g., Meenakshi Iyer" required minlength="2" />
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="signup-email">Email</label>
+              <input id="signup-email" type="email" placeholder="you@example.com" required />
+            </div>
+            <div class="field">
+              <label for="signup-age">Age</label>
+              <input id="signup-age" type="number" min="0" max="130" placeholder="28" required />
+            </div>
+          </div>
+          <div class="form-row">
+            <div class="field">
+              <label for="signup-phone">Phone (10 digits or +91…)</label>
+              <input id="signup-phone" type="tel" placeholder="9876543210" required />
+            </div>
+            <div class="field">
+              <label for="signup-password">Password (min 6 chars)</label>
+              <input id="signup-password" type="password" minlength="6" placeholder="••••••" required />
+            </div>
+          </div>
+          <div class="field">
+            <label for="signup-branch">Preferred Branch</label>
+            <select id="signup-branch">
+              <option value="">No preference</option>
+            </select>
+          </div>
+          <button type="submit" class="btn btn-primary btn-block" id="signup-submit">Create Patient Account</button>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- MAIN APPLICATION SHELL -->
+  <div id="app-view" class="app-shell hidden">
+    <aside id="sidebar" class="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-lockup dark">
+          <div class="brand-mark sm" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </div>
+          <div>
+            <span class="brand-name">CareQueue</span>
+            <span class="brand-sub" id="sidebar-role-label">Dashboard</span>
+          </div>
+        </div>
+        <button type="button" id="sidebar-close" class="icon-btn mobile-only" aria-label="Close navigation">✕</button>
+      </div>
+
+      <nav id="sidebar-nav" class="sidebar-nav" aria-label="Main navigation"></nav>
+
+      <div class="sidebar-footer">
+        <div class="user-card">
+          <div class="avatar" id="user-avatar">U</div>
+          <div class="user-meta">
+            <strong id="user-name">User</strong>
+            <span id="user-email">email@clinic.com</span>
+          </div>
+        </div>
+        <button type="button" id="logout-btn" class="btn btn-ghost btn-block btn-sm">Sign Out</button>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="menu-toggle" class="icon-btn mobile-only" aria-label="Open navigation">☰</button>
+          <div>
+            <h2 id="page-title">Overview</h2>
+            <p id="page-subtitle" class="muted"></p>
+          </div>
+        </div>
+        <div class="topbar-right">
+          <button type="button" id="refresh-btn" class="btn btn-secondary btn-sm">↻ Refresh</button>
+          <button type="button" id="notif-btn" class="btn btn-secondary btn-sm">
+            Alerts <span id="notif-count" class="count-badge">0</span>
+          </button>
+        </div>
+      </header>
+
+      <main id="content" class="content"></main>
+    </div>
+  </div>
+
+  <!-- MODAL -->
+  <div id="modal-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="modal-title">Modal</h3>
+        <button type="button" id="modal-close" class="icon-btn" aria-label="Close modal">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <!-- NOTIFICATION DRAWER -->
+  <div id="drawer-overlay" class="drawer-overlay hidden">
+    <aside class="drawer">
+      <div class="modal-header">
+        <h3>Notifications</h3>
+        <button type="button" id="drawer-close" class="icon-btn" aria-label="Close notifications">✕</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </aside>
+  </div>
+
+  <!-- TOASTS -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
