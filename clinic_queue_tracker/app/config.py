@@ -1,6 +1,7 @@
 """Application configuration loaded from environment variables."""
 
 import os
+import secrets
 
 from app.utils.custom_algorithms import custom_trim
 
@@ -10,13 +11,21 @@ class Settings:
 
     def __init__(self) -> None:
         self._load_env_file(".env")
+        self.app_env: str = os.environ.get("APP_ENV", "development")
+        self.clinic_timezone: str = os.environ.get("CLINIC_TIMEZONE", "Asia/Kolkata")
         self.database_url: str = os.environ.get(
             "DATABASE_URL",
             "postgresql+psycopg://postgres:postgres@localhost:5432/clinic_tracker",
         )
-        self.jwt_secret_key: str = os.environ.get(
-            "JWT_SECRET_KEY", "dev-clinic-queue-secret-key-2026-change-me"
-        )
+        raw_secret = custom_trim(os.environ.get("JWT_SECRET_KEY", ""))
+        if raw_secret == "" or raw_secret == "change-this-super-secret-jwt-key-in-production":
+            if self.app_env == "production":
+                raise RuntimeError(
+                    "JWT_SECRET_KEY environment variable must be set to a strong secret in production"
+                )
+            self.jwt_secret_key: str = secrets.token_urlsafe(32)
+        else:
+            self.jwt_secret_key = raw_secret
         self.jwt_algorithm: str = os.environ.get("JWT_ALGORITHM", "HS256")
         self.jwt_expire_minutes: int = int(os.environ.get("JWT_EXPIRE_MINUTES", "60"))
         self.smtp_enabled: bool = os.environ.get("SMTP_ENABLED", "false") == "true"

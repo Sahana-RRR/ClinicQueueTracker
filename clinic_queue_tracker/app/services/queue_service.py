@@ -1,7 +1,7 @@
 """Queue Management & Priority Queue Engine backed by CustomPriorityQueue."""
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app.interfaces.notification_interface import INotificationService, NotificationPayload
@@ -34,6 +34,7 @@ from app.services.audit_service import AuditLogService
 from app.services.waiting_time_service import WaitingTimeService
 from app.utils.custom_algorithms import CustomPriorityQueue
 from app.utils.exceptions import BadRequestError, ConflictError, ForbiddenError, NotFoundError
+from app.utils.time_utils import clinic_now_naive
 
 
 class QueueManagementService:
@@ -62,7 +63,7 @@ class QueueManagementService:
         return positions
 
     def _now_naive(self) -> datetime:
-        return datetime.now(timezone.utc).replace(tzinfo=None)
+        return clinic_now_naive()
 
     def _enqueue_with_custom_priority(
         self,
@@ -76,7 +77,7 @@ class QueueManagementService:
         )
         prev_positions = self._snapshot_positions(existing_waiting)
         pq = CustomPriorityQueue()
-        pq.load_entries(existing_waiting)
+        pq.load_ordered_entries(existing_waiting)
 
         rank = PRIORITY_RANKS[priority_level]
         new_entry = QueueEntry(
@@ -94,7 +95,7 @@ class QueueManagementService:
             priority_confirmed_by=confirmed_by,
         )
         self.queue_repo.create(new_entry)
-        pq.insert(new_entry)
+        pq.insert_preserving_order(new_entry)
         self.db.flush()
         self.wait_service.recalculate_doctor_queue(
             appointment.branch_id,
@@ -134,6 +135,11 @@ class QueueManagementService:
                 raise NotFoundError("Follow-up recommendation not found", "FOLLOW_UP_NOT_FOUND")
             if linked_fu.patient_id != req.patient_id:
                 raise ConflictError("Follow-up recommendation belongs to a different patient", "FOLLOW_UP_MISMATCH")
+            if linked_fu.status == "BOOKED":
+                raise ConflictError(
+                    "This follow-up recommendation is already booked",
+                    "FOLLOW_UP_ALREADY_BOOKED",
+                )
             if linked_fu.status in ("COMPLETED", "NOT_REQUIRED", "CANCELLED"):
                 raise ConflictError(
                     f"Cannot register walk-in for follow-up in {linked_fu.status} status",
@@ -420,6 +426,10 @@ class QueueManagementService:
         entry = self.queue_repo.get_by_id(queue_entry_id)
         if entry is None:
             raise NotFoundError("Queue entry not found", "QUEUE_ENTRY_NOT_FOUND")
+        if actor.role == "DOCTOR":
+            doc = self.doc_repo.get_by_id(entry.doctor_id)
+            if doc is None or doc.user_id != actor.id:
+                raise ForbiddenError("Doctors can only reorder their own queue", "CROSS_DOCTOR_DENIED")
         if entry.queue_status != "WAITING":
             raise ConflictError("Only WAITING entries can be reordered", "INVALID_QUEUE_STATE")
 
@@ -427,7 +437,7 @@ class QueueManagementService:
         waiting = self.queue_repo.get_waiting_for_doctor(entry.branch_id, entry.doctor_id)
         prev_positions = self._snapshot_positions(waiting)
         pq = CustomPriorityQueue()
-        pq.load_entries(waiting)
+        pq.load_ordered_entries(waiting)
         pq.move_to_position(entry.id, req.new_position)
         self.wait_service.recalculate_doctor_queue(
             entry.branch_id,
@@ -468,7 +478,7 @@ class QueueManagementService:
 
         waiting = self.queue_repo.get_waiting_for_doctor(entry.branch_id, entry.doctor_id)
         pq = CustomPriorityQueue()
-        pq.load_entries(waiting)
+        pq.load_ordered_entries(waiting)
         self.wait_service.recalculate_doctor_queue(
             entry.branch_id,
             entry.doctor_id,
@@ -513,8 +523,15 @@ class QueueManagementService:
             appt.status = "WAITING"
 
         waiting = self.queue_repo.get_waiting_for_doctor(entry.branch_id, entry.doctor_id)
+        others: list[QueueEntry] = []
+        o_idx = 0
+        while o_idx < len(waiting):
+            if waiting[o_idx].id != entry.id:
+                others.append(waiting[o_idx])
+            o_idx = o_idx + 1
         pq = CustomPriorityQueue()
-        pq.load_entries(waiting)
+        pq.load_ordered_entries(others)
+        pq.insert_preserving_order(entry)
         self.wait_service.recalculate_doctor_queue(
             entry.branch_id,
             entry.doctor_id,

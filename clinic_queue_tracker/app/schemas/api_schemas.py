@@ -178,7 +178,6 @@ class AppointmentCancel(BaseModel):
 
 class CheckInRequest(BaseModel):
     checkin_branch_id: str
-    arrival_timestamp: datetime | None = None
 
 
 class TransferBranchRequest(BaseModel):

@@ -7,7 +7,7 @@ from app.database import get_db
 from app.dependencies import get_current_user, get_notification_service, require_roles
 from app.interfaces.notification_interface import INotificationService
 from app.models.domain_models import User
-from app.repositories.clinic_repositories import PatientRepository
+from app.repositories.clinic_repositories import DoctorRepository, PatientRepository
 from app.schemas.api_schemas import (
     BranchCloseRequest,
     BranchCreate,
@@ -21,6 +21,17 @@ from app.schemas.api_schemas import (
 )
 from app.services.branch_patient_doctor_service import BranchService, DoctorService, PatientService
 from app.utils.exceptions import ForbiddenError
+
+
+def _authorize_doctor_self_or_admin(db: Session, doctor_id: str, actor: User) -> None:
+    if actor.role == "ADMIN":
+        return
+    doc = DoctorRepository(db).get_by_id(doctor_id)
+    if doc is None or doc.user_id != actor.id:
+        raise ForbiddenError(
+            "Doctors can only modify their own schedule, leave, or availability",
+            "CROSS_DOCTOR_DENIED",
+        )
 
 router = APIRouter(prefix="/api", tags=["Branches, Patients & Doctors"])
 
@@ -170,7 +181,16 @@ def get_patient_history(
         own = PatientRepository(db).get_by_user_id(user.id)
         if own is None or own.id != patient_id:
             raise ForbiddenError("Patients can only view their own history", "FORBIDDEN")
-    return PatientService(db).get_history(patient_id)
+    include_notes = user.role in ("PATIENT", "DOCTOR")
+    viewer_doctor_id: str | None = None
+    if user.role == "DOCTOR":
+        doc = DoctorRepository(db).get_by_user_id(user.id)
+        viewer_doctor_id = doc.id if doc is not None else "__none__"
+    return PatientService(db).get_history(
+        patient_id,
+        include_clinical_notes=include_notes,
+        viewer_doctor_id=viewer_doctor_id,
+    )
 
 
 # --- Doctors ---
@@ -218,6 +238,7 @@ def add_doctor_schedule(
     db: Session = Depends(get_db),
     staff: User = Depends(require_roles(["ADMIN", "DOCTOR"])),
 ):
+    _authorize_doctor_self_or_admin(db, doctor_id, staff)
     s = DoctorService(db).add_schedule(doctor_id, req, actor_id=staff.id)
     return {
         "scheduleId": s.id,
@@ -235,9 +256,10 @@ def add_doctor_break(
     req: DoctorBreakCreate,
     db: Session = Depends(get_db),
     staff: User = Depends(require_roles(["ADMIN", "DOCTOR"])),
+    notifier: INotificationService = Depends(get_notification_service),
 ):
-    lv = DoctorService(db).add_leave_break(doctor_id, req, actor_id=staff.id)
-    return {"leaveId": lv.id, "doctorId": lv.doctor_id, "leaveDate": lv.leave_date}
+    _authorize_doctor_self_or_admin(db, doctor_id, staff)
+    return DoctorService(db, notifier=notifier).add_leave_break(doctor_id, req, actor_id=staff.id)
 
 
 @router.patch("/doctors/{doctor_id}/availability")
@@ -248,6 +270,7 @@ def update_doctor_availability(
     staff: User = Depends(require_roles(["ADMIN", "DOCTOR"])),
     notifier: INotificationService = Depends(get_notification_service),
 ):
+    _authorize_doctor_self_or_admin(db, doctor_id, staff)
     return DoctorService(db, notifier=notifier).update_availability(doctor_id, req, actor_id=staff.id)
 
 

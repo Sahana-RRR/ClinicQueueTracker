@@ -53,6 +53,7 @@ def run_no_show_sweep(
         actor_id=staff.id,
         branch_id=req.branch_id,
         reference_timestamp=req.reference_timestamp,
+        actor_role=staff.role,
     )
 
 

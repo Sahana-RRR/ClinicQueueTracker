@@ -243,6 +243,27 @@ class AppointmentRepository:
             idx = idx + 1
         return active
 
+    def get_active_for_doctor_all_branches_on_date(
+        self, doctor_id: str, appointment_date: str
+    ) -> list[Appointment]:
+        stmt = select(Appointment).where(
+            Appointment.doctor_id == doctor_id,
+            Appointment.appointment_date == appointment_date,
+        )
+        rows = list(self.db.execute(stmt).scalars().all())
+        active: list[Appointment] = []
+        idx = 0
+        while idx < len(rows):
+            if rows[idx].status not in (
+                "CANCELLED",
+                "NO_SHOW",
+                "LEFT_WITHOUT_CONSULTATION",
+                "TRANSFERRED_OUT",
+            ):
+                active.append(rows[idx])
+            idx = idx + 1
+        return active
+
     def get_active_for_patient_on_date(self, patient_id: str, appointment_date: str) -> list[Appointment]:
         stmt = select(Appointment).where(
             Appointment.patient_id == patient_id,
@@ -339,6 +360,12 @@ class FollowUpRepository:
 
     def list_all(self) -> list[FollowUpRecommendation]:
         return list(self.db.execute(select(FollowUpRecommendation)).scalars().all())
+
+    def list_by_recommended_doctor(self, doctor_id: str) -> list[FollowUpRecommendation]:
+        stmt = select(FollowUpRecommendation).where(
+            FollowUpRecommendation.recommended_doctor_id == doctor_id
+        )
+        return list(self.db.execute(stmt).scalars().all())
 
 
 class QueueRepository:

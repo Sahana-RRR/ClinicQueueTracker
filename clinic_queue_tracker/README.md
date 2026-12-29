@@ -31,7 +31,9 @@ psql -U postgres -c "CREATE DATABASE clinic_tracker;"
 # 3. Create a .env file in clinic_queue_tracker/ with your PostgreSQL URL
 # (URL-encode special characters inside the password, e.g., '@' -> '%40')
 #   DATABASE_URL=postgresql+psycopg://postgres:YOUR_PASSWORD@localhost:5432/clinic_tracker
-#   JWT_SECRET_KEY=change-this-super-secret-jwt-key-in-production
+#   APP_ENV=development
+#   CLINIC_TIMEZONE=Asia/Kolkata
+#   JWT_SECRET_KEY=<generate-a-strong-random-secret>
 #   JWT_ALGORITHM=HS256
 #   JWT_EXPIRE_MINUTES=60
 #   SMTP_ENABLED=false
@@ -41,6 +43,9 @@ python seed_data.py
 
 # 5. Start the server (Web UI + REST API)
 uvicorn app.main:app --reload
+
+# 6. Run automated tests
+python -B -m pytest -v
 ```
 
 - **CareQueue Web UI:** `http://127.0.0.1:8000`

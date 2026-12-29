@@ -1,6 +1,6 @@
 """Consultation management service handling start, delays, completion, and audited corrections."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app.interfaces.notification_interface import INotificationService, NotificationPayload
@@ -21,6 +21,7 @@ from app.services.audit_service import AuditLogService
 from app.services.waiting_time_service import WaitingTimeService
 from app.utils.custom_algorithms import CustomPriorityQueue
 from app.utils.exceptions import ConflictError, ForbiddenError, NotFoundError, UnprocessableError
+from app.utils.time_utils import clinic_now_naive
 
 
 class ConsultationService:
@@ -36,7 +37,7 @@ class ConsultationService:
         self.audit = AuditLogService(db)
 
     def _now_naive(self) -> datetime:
-        return datetime.now(timezone.utc).replace(tzinfo=None)
+        return clinic_now_naive()
 
     def start_next_consultation(self, doctor_id: str, branch_id: str, actor: User) -> dict:
         if actor.role not in ("DOCTOR", "ADMIN"):
@@ -88,7 +89,7 @@ class ConsultationService:
             prev_positions[remaining[p_idx].id] = remaining[p_idx].queue_position
             p_idx = p_idx + 1
         pq = CustomPriorityQueue()
-        pq.load_entries(remaining)
+        pq.load_ordered_entries(remaining)
         self.wait_service.recalculate_doctor_queue(
             branch_id, doctor_id, reference_time=now, previous_positions=prev_positions
         )
@@ -245,6 +246,11 @@ class ConsultationService:
         cons = self.cons_repo.get_by_id(consultation_id)
         if cons is None:
             raise NotFoundError("Consultation not found", "CONSULTATION_NOT_FOUND")
+        doc = self.doc_repo.get_by_id(cons.doctor_id)
+        if actor.role == "DOCTOR" and (doc is None or doc.user_id != actor.id):
+            raise ForbiddenError(
+                "Doctors can only correct their own consultation records", "CROSS_DOCTOR_DENIED"
+            )
 
         prev = {"outcomeNotes": cons.outcome_notes, "actualDurationMins": cons.actual_duration_mins}
         cons.outcome_notes = req.outcome_notes

@@ -1,7 +1,7 @@
 """Appointment booking, validation, multi-branch check-in, transfer, and follow-up booking."""
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -39,6 +39,7 @@ from app.utils.exceptions import (
     NotFoundError,
     UnprocessableError,
 )
+from app.utils.time_utils import clinic_now_naive
 
 
 class AppointmentService:
@@ -56,7 +57,7 @@ class AppointmentService:
         self.audit = AuditLogService(db)
 
     def _now_naive(self) -> datetime:
-        return datetime.now(timezone.utc).replace(tzinfo=None)
+        return clinic_now_naive()
 
     def _validate_slot_and_patient(
         self,
@@ -86,6 +87,25 @@ class AppointmentService:
         travel_buffer = cfg.cross_branch_travel_buffer_mins if cfg is not None else 60
         new_start = time_to_minutes(appt_time)
         new_end = new_start + doctor.consultation_duration_mins
+
+        # Validate doctor-side overlap across ALL branches (prevents double-booking doctor at two branches)
+        doc_appts = self.appt_repo.get_active_for_doctor_all_branches_on_date(doctor.id, appt_date)
+        doc_intervals: list[tuple[int, int]] = []
+        d_idx = 0
+        while d_idx < len(doc_appts):
+            da = doc_appts[d_idx]
+            if ignore_appointment_id is not None and da.id == ignore_appointment_id:
+                d_idx = d_idx + 1
+                continue
+            dst = time_to_minutes(da.appointment_time)
+            den = dst + da.expected_duration_mins
+            doc_intervals.append((dst, den))
+            d_idx = d_idx + 1
+        if has_interval_overlap(new_start, new_end, doc_intervals, buffer_mins=0):
+            raise ConflictError(
+                "Doctor already has an overlapping appointment at this time (same or another branch)",
+                "DOCTOR_OVERLAP_CONFLICT",
+            )
 
         patient_appts = self.appt_repo.get_active_for_patient_on_date(patient_id, appt_date)
         same_branch_intervals: list[tuple[int, int]] = []
@@ -123,6 +143,7 @@ class AppointmentService:
         follow_up_id: str | None = None,
         booking_type: str = "SCHEDULED",
         is_outside_window: bool = False,
+        commit: bool = True,
     ) -> Appointment:
         doctor = self.doc_service.get_doctor(req.doctor_id)
         self._validate_slot_and_patient(
@@ -170,7 +191,8 @@ class AppointmentService:
                 is_essential=True,
             )
         )
-        self.db.commit()
+        if commit:
+            self.db.commit()
         return appt
 
     def book_follow_up(self, follow_up_id: str, req: FollowUpBookRequest, actor: User) -> Appointment:
@@ -181,6 +203,10 @@ class AppointmentService:
             own = self.patient_repo.get_by_user_id(actor.id)
             if own is None or own.id != rec.patient_id:
                 raise ForbiddenError("Patients can only book their own follow-ups", "FORBIDDEN")
+        if rec.status == "BOOKED":
+            raise ConflictError(
+                "This follow-up recommendation is already booked", "FOLLOW_UP_ALREADY_BOOKED"
+            )
         if rec.status in ("COMPLETED", "NOT_REQUIRED", "CANCELLED"):
             raise ConflictError(
                 f"Cannot book follow-up in {rec.status} status", "FOLLOW_UP_CLOSED"
@@ -219,6 +245,7 @@ class AppointmentService:
             follow_up_id=rec.id,
             booking_type="FOLLOW_UP",
             is_outside_window=is_outside_window,
+            commit=False,
         )
         rec.status = "BOOKED"
         rec.booked_appointment_id = appt.id
@@ -313,6 +340,12 @@ class AppointmentService:
         prev_status = appt.status
         appt.status = "CANCELLED"
 
+        if appt.follow_up_id is not None:
+            fu = self.fu_repo.get_by_id(appt.follow_up_id)
+            if fu is not None and fu.status == "BOOKED" and fu.booked_appointment_id == appt.id:
+                fu.status = "RECOMMENDED"
+                fu.booked_appointment_id = None
+
         q_entry = self.queue_repo.get_by_appointment(appt.id)
         if q_entry is not None and q_entry.queue_status == "WAITING":
             q_entry.queue_status = "REMOVED"
@@ -346,11 +379,11 @@ class AppointmentService:
 
         appt = self.get_appointment(appointment_id)
 
+        now_check = self._now_naive()
         # Multi-branch validation: Appointment booked at Branch A is NOT valid at Branch B
         if req.checkin_branch_id != appt.branch_id:
             booked_branch = self.branch_repo.get_by_id(appt.branch_id)
             branch_name = booked_branch.branch_name if booked_branch is not None else appt.branch_id
-            now_check = req.arrival_timestamp if req.arrival_timestamp is not None else self._now_naive()
             slot_dt_check = datetime.strptime(f"{appt.appointment_date} {appt.appointment_time}", "%Y-%m-%d %H:%M")
             cfg_check = self.branch_repo.get_settings(appt.branch_id)
             grace_check = cfg_check.no_show_grace_mins if cfg_check is not None else 15
@@ -386,7 +419,7 @@ class AppointmentService:
                 f"Cannot check in appointment in {appt.status} state", "INVALID_STATE_TRANSITION"
             )
 
-        now = req.arrival_timestamp if req.arrival_timestamp is not None else self._now_naive()
+        now = now_check
         slot_dt = datetime.strptime(f"{appt.appointment_date} {appt.appointment_time}", "%Y-%m-%d %H:%M")
         cfg = self.branch_repo.get_settings(appt.branch_id)
         early_window = cfg.early_checkin_window_mins if cfg is not None else 30
@@ -557,12 +590,13 @@ class AppointmentService:
             actor=actor,
             follow_up_id=orig_appt.follow_up_id,
             booking_type=orig_appt.booking_type,
+            commit=False,
         )
         if orig_appt.follow_up_id is not None:
             fu = self.fu_repo.get_by_id(orig_appt.follow_up_id)
             if fu is not None:
                 fu.booked_appointment_id = new_appt.id
-                self.db.commit()
+        self.db.commit()
         return {
             "transferredFromAppointmentId": orig_appt.id,
             "newAppointmentId": new_appt.id,

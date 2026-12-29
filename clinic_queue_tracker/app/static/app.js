@@ -1286,7 +1286,6 @@ async function renderReceptionCheckIn(container) {
         <form id="ci-form" class="stack-md">
           <div class="field"><label>Appointment ID</label><input name="appointment_id" placeholder="Paste Appointment ID" required /></div>
           <div class="field"><label>Arrival Branch</label><select name="checkin_branch_id">${branchOptionsHtml(state.selectedBranchId, false, true)}</select></div>
-          <div class="field"><label>Arrival Timestamp (optional, for demo/testing)</label><input name="arrival_timestamp" type="datetime-local" /></div>
           <div id="ci-result"></div>
           <button type="submit" class="btn btn-primary">Check In Patient</button>
         </form>
@@ -1323,14 +1322,12 @@ async function renderReceptionCheckIn(container) {
     const fd = new FormData(e.target);
     const apptId = fd.get("appointment_id").trim();
     const arrBranch = fd.get("checkin_branch_id");
-    const tsRaw = fd.get("arrival_timestamp");
     const resBox = document.getElementById("ci-result");
     try {
       const res = await api(`/api/appointments/${encodeURIComponent(apptId)}/check-in`, {
         method: "POST",
         body: {
           checkin_branch_id: arrBranch,
-          arrival_timestamp: tsRaw ? `${tsRaw}:00` : null,
         },
       });
       resBox.innerHTML = `<div class="alert alert-info">Checked in! Position <strong>#${res.queuePosition}</strong>, est. wait <strong>${res.estimatedWaitMins} min</strong>${res.isLateArrival ? " (late within grace)" : ""}.</div>`;
@@ -2020,7 +2017,7 @@ async function renderReportsView(container, isAdmin) {
       <div class="kpi-card"><span class="kpi-label">Total Appointments</span><span class="kpi-value">${daily.totalAppointments}</span><span class="kpi-note">${esc(daily.date)}</span></div>
       <div class="kpi-card"><span class="kpi-label">Completed</span><span class="kpi-value">${daily.completed}</span><span class="kpi-note">Avg ${daily.avgConsultationDurationMins} min</span></div>
       <div class="kpi-card"><span class="kpi-label">No-Shows / Cancelled</span><span class="kpi-value">${daily.noShows} / ${daily.cancelled}</span><span class="kpi-note">Transferred: ${daily.transferredOut}</span></div>
-      <div class="kpi-card"><span class="kpi-label">Emergencies / Walk-Ins</span><span class="kpi-value">${daily.emergencies} / ${daily.walkIns}</span><span class="kpi-note">Avg delay: ${daily.avgRecordedDelayMins} min</span></div>`;
+      <div class="kpi-card"><span class="kpi-label">Emergencies / Walk-Ins</span><span class="kpi-value">${daily.emergencies} / ${daily.walkIns}</span><span class="kpi-note">Avg wait: ${daily.avgWaitMins} min · Delay: ${daily.avgRecordedDelayMins} min</span></div>`;
 
     document.getElementById("rep-followup").innerHTML = `
       <div class="card-header">

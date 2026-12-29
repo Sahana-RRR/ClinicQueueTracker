@@ -273,11 +273,26 @@ class PatientService:
         self.db.refresh(patient)
         return patient
 
-    def get_history(self, patient_id: str) -> dict:
+    def get_history(
+        self,
+        patient_id: str,
+        include_clinical_notes: bool = True,
+        viewer_doctor_id: str | None = None,
+    ) -> dict:
         patient = self.get_patient(patient_id)
         appointments = self.appt_repo.list_by_patient(patient_id)
         consultations = self.cons_repo.list_by_patient(patient_id)
         follow_ups = self.fu_repo.list_by_patient(patient_id)
+
+        # Follow-up original consultations authorized for viewer_doctor_id
+        authorized_cons_ids: list[str] = []
+        if viewer_doctor_id is not None:
+            fu_auth_idx = 0
+            while fu_auth_idx < len(follow_ups):
+                fu_row = follow_ups[fu_auth_idx]
+                if fu_row.recommended_doctor_id == viewer_doctor_id:
+                    authorized_cons_ids.append(fu_row.original_consultation_id)
+                fu_auth_idx = fu_auth_idx + 1
 
         appt_list: list[dict] = []
         idx = 0
@@ -301,20 +316,29 @@ class PatientService:
         c_idx = 0
         while c_idx < len(consultations):
             c = consultations[c_idx]
-            cons_list.append(
-                {
-                    "consultationId": c.id,
-                    "appointmentId": c.appointment_id,
-                    "branchId": c.branch_id,
-                    "doctorId": c.doctor_id,
-                    "startedAt": c.started_at.isoformat(),
-                    "endedAt": c.ended_at.isoformat() if c.ended_at is not None else None,
-                    "actualDurationMins": c.actual_duration_mins,
-                    "delayMins": c.delay_mins,
-                    "status": c.status,
-                    "outcomeNotes": c.outcome_notes,
-                }
-            )
+            item = {
+                "consultationId": c.id,
+                "appointmentId": c.appointment_id,
+                "branchId": c.branch_id,
+                "doctorId": c.doctor_id,
+                "startedAt": c.started_at.isoformat(),
+                "endedAt": c.ended_at.isoformat() if c.ended_at is not None else None,
+                "actualDurationMins": c.actual_duration_mins,
+                "delayMins": c.delay_mins,
+                "status": c.status,
+            }
+            if include_clinical_notes:
+                can_view_notes = viewer_doctor_id is None or c.doctor_id == viewer_doctor_id
+                if not can_view_notes:
+                    a_idx = 0
+                    while a_idx < len(authorized_cons_ids):
+                        if authorized_cons_ids[a_idx] == c.id:
+                            can_view_notes = True
+                            break
+                        a_idx = a_idx + 1
+                if can_view_notes:
+                    item["outcomeNotes"] = c.outcome_notes
+            cons_list.append(item)
             c_idx = c_idx + 1
 
         fu_list: list[dict] = []
@@ -444,8 +468,8 @@ class DoctorService:
         self.db.commit()
         return sched
 
-    def add_leave_break(self, doctor_id: str, req: DoctorBreakCreate, actor_id: str) -> DoctorLeaveBreak:
-        self.get_doctor(doctor_id)
+    def add_leave_break(self, doctor_id: str, req: DoctorBreakCreate, actor_id: str) -> dict:
+        doc = self.get_doctor(doctor_id)
         leave = DoctorLeaveBreak(
             doctor_id=doctor_id,
             branch_id=req.branch_id,
@@ -455,9 +479,71 @@ class DoctorService:
             reason=req.reason,
         )
         self.doc_repo.add_leave_break(leave)
-        self.audit.record(actor_id, "DOCTOR_BREAK_LEAVE_ADDED", "DOCTOR", doctor_id, new_value=req.leave_date)
+
+        # Flag already-booked/waiting appointments impacted by this leave or break
+        is_full_day = req.start_time is None or req.end_time is None
+        leave_interval: list[tuple[int, int]] = []
+        if not is_full_day and req.start_time is not None and req.end_time is not None:
+            leave_interval.append((time_to_minutes(req.start_time), time_to_minutes(req.end_time)))
+
+        appts = self.appt_repo.list_by_doctor(doctor_id, appointment_date=req.leave_date)
+        flagged_count = 0
+        removed_from_queue = 0
+        idx = 0
+        while idx < len(appts):
+            a = appts[idx]
+            if (req.branch_id is None or a.branch_id == req.branch_id) and a.status in (
+                "SCHEDULED",
+                "CHECKED_IN",
+                "WAITING",
+            ):
+                st = time_to_minutes(a.appointment_time)
+                en = st + a.expected_duration_mins
+                overlaps = is_full_day or has_interval_overlap(st, en, leave_interval, buffer_mins=0)
+                if overlaps:
+                    a.status = "REQUIRES_REASSIGNMENT"
+                    flagged_count = flagged_count + 1
+                    q_entry = self.queue_repo.get_by_appointment(a.id)
+                    if q_entry is not None and q_entry.queue_status == "WAITING":
+                        q_entry.queue_status = "REMOVED"
+                        q_entry.queue_position = 0
+                        q_entry.estimated_wait_mins = 0
+                        removed_from_queue = removed_from_queue + 1
+                    if self.notifier is not None:
+                        self.notifier.send(
+                            NotificationPayload(
+                                notification_type="DOCTOR_LEAVE_REASSIGNMENT",
+                                patient_id=a.patient_id,
+                                message=(
+                                    f"{doc.full_name} is on leave/break on {req.leave_date}. "
+                                    f"Your appointment {a.appointment_code} ({a.appointment_time}) "
+                                    "requires reassignment or rebooking."
+                                ),
+                                is_essential=True,
+                            )
+                        )
+            idx = idx + 1
+
+        self.audit.record(
+            actor_id,
+            "DOCTOR_BREAK_LEAVE_ADDED",
+            "DOCTOR",
+            doctor_id,
+            new_value={
+                "leaveDate": req.leave_date,
+                "flaggedAppointments": flagged_count,
+                "removedFromQueue": removed_from_queue,
+            },
+            reason=req.reason,
+        )
         self.db.commit()
-        return leave
+        return {
+            "leaveId": leave.id,
+            "doctorId": leave.doctor_id,
+            "leaveDate": leave.leave_date,
+            "flaggedAppointments": flagged_count,
+            "removedFromQueue": removed_from_queue,
+        }
 
     def update_availability(
         self, doctor_id: str, req: DoctorAvailabilityUpdate, actor_id: str

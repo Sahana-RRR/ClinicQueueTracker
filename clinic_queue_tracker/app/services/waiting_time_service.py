@@ -1,6 +1,6 @@
 """Dynamic waiting-time estimation engine using explicit loops (no sum/max/min/abs)."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app.interfaces.notification_interface import INotificationService, NotificationPayload
@@ -14,6 +14,7 @@ from app.utils.custom_algorithms import (
     clamp_positive_floor,
     custom_abs,
 )
+from app.utils.time_utils import clinic_now_naive
 
 
 class WaitingTimeService:
@@ -34,7 +35,7 @@ class WaitingTimeService:
         reference_time: datetime | None = None,
         previous_positions: dict[str, int] | None = None,
     ) -> list[dict]:
-        now = reference_time if reference_time is not None else datetime.now(timezone.utc).replace(tzinfo=None)
+        now = reference_time if reference_time is not None else clinic_now_naive()
         waiting = self.queue_repo.get_waiting_for_doctor(branch_id, doctor_id)
 
         active_cons = self.cons_repo.get_active_for_doctor(doctor_id)

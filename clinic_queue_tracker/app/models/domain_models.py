@@ -1,12 +1,13 @@
 """Relational SQLAlchemy models for all 13 tables in the Clinic Queue Tracker."""
 
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime
 
 from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.utils.time_utils import clinic_now_naive
 
 
 def generate_uuid() -> str:
@@ -14,7 +15,7 @@ def generate_uuid() -> str:
 
 
 def utc_now() -> datetime:
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return clinic_now_naive()
 
 
 PRIORITY_RANKS = {
@@ -121,7 +122,6 @@ class Appointment(Base):
     __table_args__ = (
         Index(
             "uq_active_doctor_slot",
-            "branch_id",
             "doctor_id",
             "appointment_date",
             "appointment_time",

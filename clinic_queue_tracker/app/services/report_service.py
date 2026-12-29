@@ -7,6 +7,7 @@ from app.repositories.clinic_repositories import (
     ConsultationRepository,
     DoctorRepository,
     FollowUpRepository,
+    QueueRepository,
 )
 from app.utils.custom_algorithms import custom_mean
 
@@ -17,6 +18,7 @@ class ReportService:
         self.cons_repo = ConsultationRepository(db)
         self.doc_repo = DoctorRepository(db)
         self.fu_repo = FollowUpRepository(db)
+        self.queue_repo = QueueRepository(db)
 
     def get_daily_report(self, target_date: str, branch_id: str | None = None) -> dict:
         appts = self.appt_repo.list_by_date(target_date, branch_id=branch_id)
@@ -28,6 +30,7 @@ class ReportService:
         walk_ins = 0
         transferred = 0
 
+        waits: list[int | float] = []
         idx = 0
         while idx < len(appts):
             a = appts[idx]
@@ -43,6 +46,14 @@ class ReportService:
                 emergencies = emergencies + 1
             elif a.booking_type == "WALK_IN":
                 walk_ins = walk_ins + 1
+            q_entry = self.queue_repo.get_by_appointment(a.id)
+            if q_entry is not None:
+                cons_for_appt = self.cons_repo.get_by_appointment(a.id)
+                if cons_for_appt is not None:
+                    actual_wait = (cons_for_appt.started_at - q_entry.arrival_time).total_seconds() / 60.0
+                    waits.append(actual_wait if actual_wait >= 0 else 0.0)
+                else:
+                    waits.append(q_entry.estimated_wait_mins)
             idx = idx + 1
 
         all_cons = self.cons_repo.list_all()
@@ -71,6 +82,7 @@ class ReportService:
             "walkIns": walk_ins,
             "avgConsultationDurationMins": round(custom_mean(durations), 2),
             "avgRecordedDelayMins": round(custom_mean(delays), 2),
+            "avgWaitMins": round(custom_mean(waits), 2),
         }
 
     def get_doctor_performance(self) -> list[dict]:

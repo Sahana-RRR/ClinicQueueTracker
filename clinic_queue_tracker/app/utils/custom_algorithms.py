@@ -258,6 +258,35 @@ class CustomPriorityQueue:
             self.insert(entries[idx])
             idx = idx + 1
 
+    def load_ordered_entries(self, entries: list[Any]) -> None:
+        """Load entries preserving their existing queue_position order (keeps manual reorders)."""
+        ordered = custom_sort_by_key(entries, lambda e: e.queue_position, descending=False)
+        self._items = []
+        idx = 0
+        while idx < len(ordered):
+            self._items.append(ordered[idx])
+            idx = idx + 1
+        self.recalculate_positions()
+
+    def insert_preserving_order(self, new_entry: Any) -> int:
+        """Insert a new entry at the end of its priority tier without disturbing existing order."""
+        insert_index = len(self._items)
+        index = 0
+        while index < len(self._items):
+            if new_entry.priority_rank > self._items[index].priority_rank:
+                insert_index = index
+                break
+            index = index + 1
+
+        self._items.append(None)
+        pos = len(self._items) - 1
+        while pos > insert_index:
+            self._items[pos] = self._items[pos - 1]
+            pos = pos - 1
+        self._items[insert_index] = new_entry
+        self.recalculate_positions()
+        return insert_index + 1
+
     def insert(self, new_entry: Any) -> int:
         """Insert entry into ordered position via manual array right-shift."""
         insert_index = len(self._items)

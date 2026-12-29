@@ -1,6 +1,6 @@
 """Smart Rule Engine for No-Show Sweeps, Missed Follow-Ups, and Overtime Delay Detection."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 from sqlalchemy.orm import Session
 
 from app.interfaces.notification_interface import INotificationService, NotificationPayload
@@ -12,6 +12,8 @@ from app.repositories.clinic_repositories import (
 )
 from app.services.audit_service import AuditLogService
 from app.services.waiting_time_service import WaitingTimeService
+from app.utils.exceptions import BadRequestError, ForbiddenError
+from app.utils.time_utils import clinic_now_naive, to_clinic_naive
 
 
 class RuleEngineService:
@@ -32,12 +34,24 @@ class RuleEngineService:
         actor_id: str,
         branch_id: str | None = None,
         reference_timestamp: datetime | None = None,
+        actor_role: str = "ADMIN",
     ) -> dict:
-        now = (
-            reference_timestamp
-            if reference_timestamp is not None
-            else datetime.now(timezone.utc).replace(tzinfo=None)
-        )
+        server_now = clinic_now_naive()
+        if reference_timestamp is not None:
+            if actor_role != "ADMIN":
+                raise ForbiddenError(
+                    "Only ADMIN may supply reference_timestamp for no-show sweep",
+                    "FORBIDDEN",
+                )
+            ref_local = to_clinic_naive(reference_timestamp)
+            if ref_local > server_now:
+                raise BadRequestError(
+                    "reference_timestamp cannot be in the future",
+                    "FUTURE_REFERENCE_TIMESTAMP",
+                )
+            now = ref_local
+        else:
+            now = server_now
         scheduled = self.appt_repo.list_scheduled_for_sweep(branch_id=branch_id)
         marked_no_show: list[str] = []
         marked_missed_follow_ups: list[str] = []
@@ -94,11 +108,8 @@ class RuleEngineService:
     def detect_overtime_consultations(
         self, actor_id: str, reference_timestamp: datetime | None = None
     ) -> dict:
-        now = (
-            reference_timestamp
-            if reference_timestamp is not None
-            else datetime.now(timezone.utc).replace(tzinfo=None)
-        )
+        server_now = clinic_now_naive()
+        now = to_clinic_naive(reference_timestamp) if reference_timestamp is not None else server_now
         all_cons = self.cons_repo.list_all()
         auto_delayed: list[str] = []
         idx = 0
