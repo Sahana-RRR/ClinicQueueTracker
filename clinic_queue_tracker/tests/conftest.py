@@ -26,6 +26,46 @@ def auth_headers(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _add_daily_schedule(
+    client: TestClient,
+    headers: dict,
+    doctor_id: str,
+    branch_id: str,
+    start_time: str,
+    end_time: str,
+) -> None:
+    day = 0
+    while day <= 6:
+        client.post(
+            f"/api/doctors/{doctor_id}/schedules",
+            headers=headers,
+            json={
+                "branch_id": branch_id,
+                "day_of_week": day,
+                "start_time": start_time,
+                "end_time": end_time,
+                "is_working_day": True,
+            },
+        )
+        day = day + 1
+
+
+def _seed_admin_user(session_factory) -> None:
+    db = session_factory()
+    try:
+        admin = User(
+            name="Test Admin",
+            email="admin@clinic.com",
+            password_hash=hash_password("Admin@123"),
+            role="ADMIN",
+            is_active=True,
+        )
+        db.add(admin)
+        db.commit()
+    finally:
+        db.close()
+
+
 @pytest.fixture()
 def clinic_setup():
     engine = create_engine(
@@ -52,18 +92,7 @@ def clinic_setup():
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
-
-    db = TestingSessionLocal()
-    admin = User(
-        name="Test Admin",
-        email="admin@clinic.com",
-        password_hash=hash_password("Admin@123"),
-        role="ADMIN",
-        is_active=True,
-    )
-    db.add(admin)
-    db.commit()
-    db.close()
+    _seed_admin_user(TestingSessionLocal)
 
     client = TestClient(app)
     admin_tok = login_token(client, "admin@clinic.com", "Admin@123")
@@ -92,7 +121,7 @@ def clinic_setup():
         },
     )
 
-    # Dr. Kumar works Branch A 09:00-13:00 and Branch B 09:00-18:00 (overlapping shifts to test guard)
+    # Dr. Kumar works overlapping shifts across Branch A & B to exercise cross-branch overlap guard
     dr_kumar = client.post(
         "/api/doctors",
         headers=ah,
@@ -107,31 +136,8 @@ def clinic_setup():
             "end_time": "13:00",
         },
     ).json()
-    day = 0
-    while day <= 6:
-        client.post(
-            f"/api/doctors/{dr_kumar['doctorId']}/schedules",
-            headers=ah,
-            json={
-                "branch_id": b_east["branchId"],
-                "day_of_week": day,
-                "start_time": "09:00",
-                "end_time": "18:00",
-                "is_working_day": True,
-            },
-        )
-        client.post(
-            f"/api/doctors/{dr_kumar['doctorId']}/schedules",
-            headers=ah,
-            json={
-                "branch_id": b_main["branchId"],
-                "day_of_week": day,
-                "start_time": "09:00",
-                "end_time": "13:00",
-                "is_working_day": True,
-            },
-        )
-        day = day + 1
+    _add_daily_schedule(client, ah, dr_kumar["doctorId"], b_east["branchId"], "09:00", "18:00")
+    _add_daily_schedule(client, ah, dr_kumar["doctorId"], b_main["branchId"], "09:00", "13:00")
 
     dr_meera = client.post(
         "/api/doctors",

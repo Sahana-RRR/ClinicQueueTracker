@@ -25,7 +25,24 @@ from app.schemas.api_schemas import (
 )
 from app.services.audit_service import AuditLogService
 from app.services.branch_patient_doctor_service import DoctorService
+from app.services.clinic_helpers import (
+    authorize_patient_record_access,
+    remove_waiting_queue_entry,
+    validate_open_follow_up,
+)
 from app.services.queue_service import QueueManagementService
+from app.utils.constants import (
+    ALREADY_CHECKED_IN_STATUSES,
+    DEFAULT_CANCEL_CUTOFF_MINS,
+    DEFAULT_CROSS_BRANCH_TRAVEL_BUFFER_MINS,
+    DEFAULT_EARLY_CHECKIN_WINDOW_MINS,
+    DEFAULT_GRACE_PERIOD_MINS,
+    NON_CANCELLABLE_APPOINTMENT_STATUSES,
+    PRIORITY_NORMAL,
+    PRIORITY_WALK_IN,
+    RESCHEDULABLE_APPOINTMENT_STATUSES,
+    STAFF_ROLES,
+)
 from app.utils.custom_algorithms import (
     custom_lowercase,
     has_interval_overlap,
@@ -59,6 +76,82 @@ class AppointmentService:
     def _now_naive(self) -> datetime:
         return clinic_now_naive()
 
+    def _collect_intervals(
+        self, appts: list[Appointment], ignore_appointment_id: str | None
+    ) -> list[tuple[int, int]]:
+        intervals: list[tuple[int, int]] = []
+        idx = 0
+        while idx < len(appts):
+            appt = appts[idx]
+            if ignore_appointment_id is not None and appt.id == ignore_appointment_id:
+                idx = idx + 1
+                continue
+            start_min = time_to_minutes(appt.appointment_time)
+            intervals.append((start_min, start_min + appt.expected_duration_mins))
+            idx = idx + 1
+        return intervals
+
+    def _validate_doctor_cross_branch_overlap(
+        self,
+        doctor_id: str,
+        appt_date: str,
+        new_start: int,
+        new_end: int,
+        ignore_appointment_id: str | None,
+    ) -> None:
+        doc_appts = self.appt_repo.get_active_for_doctor_all_branches_on_date(doctor_id, appt_date)
+        doc_intervals = self._collect_intervals(doc_appts, ignore_appointment_id)
+        if has_interval_overlap(new_start, new_end, doc_intervals, buffer_mins=0):
+            raise ConflictError(
+                "Doctor already has an overlapping appointment at this time (same or another branch)",
+                "DOCTOR_OVERLAP_CONFLICT",
+            )
+
+    def _validate_patient_overlap_and_travel_buffer(
+        self,
+        patient_id: str,
+        branch_id: str,
+        appt_date: str,
+        new_start: int,
+        new_end: int,
+        ignore_appointment_id: str | None,
+    ) -> None:
+        cfg = self.branch_repo.get_settings(branch_id)
+        travel_buffer = (
+            cfg.cross_branch_travel_buffer_mins
+            if cfg is not None
+            else DEFAULT_CROSS_BRANCH_TRAVEL_BUFFER_MINS
+        )
+        patient_appts = self.appt_repo.get_active_for_patient_on_date(patient_id, appt_date)
+        same_branch: list[Appointment] = []
+        diff_branch: list[Appointment] = []
+        idx = 0
+        while idx < len(patient_appts):
+            pa = patient_appts[idx]
+            if pa.branch_id == branch_id:
+                same_branch.append(pa)
+            else:
+                diff_branch.append(pa)
+            idx = idx + 1
+
+        if has_interval_overlap(
+            new_start, new_end, self._collect_intervals(same_branch, ignore_appointment_id), buffer_mins=0
+        ):
+            raise ConflictError(
+                "Patient already has an overlapping appointment at this time",
+                "PATIENT_OVERLAP_CONFLICT",
+            )
+        if has_interval_overlap(
+            new_start,
+            new_end,
+            self._collect_intervals(diff_branch, ignore_appointment_id),
+            buffer_mins=travel_buffer,
+        ):
+            raise ConflictError(
+                f"Cross-branch multispecialty appointments must leave at least {travel_buffer} mins travel buffer",
+                "CROSS_BRANCH_TRAVEL_BUFFER_CONFLICT",
+            )
+
     def _validate_slot_and_patient(
         self,
         patient_id: str,
@@ -73,7 +166,6 @@ class AppointmentService:
         if not doctor.is_active or doctor.availability_status == "UNAVAILABLE":
             raise ConflictError("Doctor is unavailable", "DOCTOR_UNAVAILABLE")
 
-        # Validate slot exists in branch schedule & not on leave/break
         available_slots = self.doc_service.get_available_slots(doctor.id, branch_id, appt_date)
         if not list_contains(available_slots, appt_time):
             raise ConflictError(
@@ -82,59 +174,14 @@ class AppointmentService:
                 {"availableSlots": available_slots},
             )
 
-        # Validate patient cross-doctor overlap & cross-branch travel buffer
-        cfg = self.branch_repo.get_settings(branch_id)
-        travel_buffer = cfg.cross_branch_travel_buffer_mins if cfg is not None else 60
         new_start = time_to_minutes(appt_time)
         new_end = new_start + doctor.consultation_duration_mins
-
-        # Validate doctor-side overlap across ALL branches (prevents double-booking doctor at two branches)
-        doc_appts = self.appt_repo.get_active_for_doctor_all_branches_on_date(doctor.id, appt_date)
-        doc_intervals: list[tuple[int, int]] = []
-        d_idx = 0
-        while d_idx < len(doc_appts):
-            da = doc_appts[d_idx]
-            if ignore_appointment_id is not None and da.id == ignore_appointment_id:
-                d_idx = d_idx + 1
-                continue
-            dst = time_to_minutes(da.appointment_time)
-            den = dst + da.expected_duration_mins
-            doc_intervals.append((dst, den))
-            d_idx = d_idx + 1
-        if has_interval_overlap(new_start, new_end, doc_intervals, buffer_mins=0):
-            raise ConflictError(
-                "Doctor already has an overlapping appointment at this time (same or another branch)",
-                "DOCTOR_OVERLAP_CONFLICT",
-            )
-
-        patient_appts = self.appt_repo.get_active_for_patient_on_date(patient_id, appt_date)
-        same_branch_intervals: list[tuple[int, int]] = []
-        diff_branch_intervals: list[tuple[int, int]] = []
-
-        idx = 0
-        while idx < len(patient_appts):
-            pa = patient_appts[idx]
-            if ignore_appointment_id is not None and pa.id == ignore_appointment_id:
-                idx = idx + 1
-                continue
-            st = time_to_minutes(pa.appointment_time)
-            en = st + pa.expected_duration_mins
-            if pa.branch_id == branch_id:
-                same_branch_intervals.append((st, en))
-            else:
-                diff_branch_intervals.append((st, en))
-            idx = idx + 1
-
-        if has_interval_overlap(new_start, new_end, same_branch_intervals, buffer_mins=0):
-            raise ConflictError(
-                "Patient already has an overlapping appointment at this time",
-                "PATIENT_OVERLAP_CONFLICT",
-            )
-        if has_interval_overlap(new_start, new_end, diff_branch_intervals, buffer_mins=travel_buffer):
-            raise ConflictError(
-                f"Cross-branch multispecialty appointments must leave at least {travel_buffer} mins travel buffer",
-                "CROSS_BRANCH_TRAVEL_BUFFER_CONFLICT",
-            )
+        self._validate_doctor_cross_branch_overlap(
+            doctor.id, appt_date, new_start, new_end, ignore_appointment_id
+        )
+        self._validate_patient_overlap_and_travel_buffer(
+            patient_id, branch_id, appt_date, new_start, new_end, ignore_appointment_id
+        )
 
     def book_appointment(
         self,
@@ -196,42 +243,14 @@ class AppointmentService:
         return appt
 
     def book_follow_up(self, follow_up_id: str, req: FollowUpBookRequest, actor: User) -> Appointment:
-        rec = self.fu_repo.get_by_id(follow_up_id)
-        if rec is None:
-            raise NotFoundError("Follow-up recommendation not found", "FOLLOW_UP_NOT_FOUND")
-        if actor.role == "PATIENT":
-            own = self.patient_repo.get_by_user_id(actor.id)
-            if own is None or own.id != rec.patient_id:
-                raise ForbiddenError("Patients can only book their own follow-ups", "FORBIDDEN")
-        if rec.status == "BOOKED":
-            raise ConflictError(
-                "This follow-up recommendation is already booked", "FOLLOW_UP_ALREADY_BOOKED"
-            )
-        if rec.status in ("COMPLETED", "NOT_REQUIRED", "CANCELLED"):
-            raise ConflictError(
-                f"Cannot book follow-up in {rec.status} status", "FOLLOW_UP_CLOSED"
-            )
-        if req.appointment_date > rec.valid_until_date:
-            raise BadRequestError(
-                f"Follow-up recommendation expired on {rec.valid_until_date}",
-                "FOLLOW_UP_EXPIRED",
-            )
+        rec = validate_open_follow_up(
+            self.fu_repo, follow_up_id, req.appointment_date, action_label="book"
+        )
+        authorize_patient_record_access(
+            self.patient_repo, actor, rec.patient_id, "Patients can only book their own follow-ups"
+        )
 
-        target_doc_id = req.doctor_id if req.doctor_id is not None else rec.recommended_doctor_id
-        if target_doc_id != rec.recommended_doctor_id:
-            if not req.patient_approved_alternative_doctor:
-                raise ConflictError(
-                    "Switching from recommended doctor requires explicit patient approval",
-                    "ALTERNATIVE_DOCTOR_APPROVAL_REQUIRED",
-                )
-            rec_doc = self.doc_service.get_doctor(rec.recommended_doctor_id)
-            alt_doc = self.doc_service.get_doctor(target_doc_id)
-            if custom_lowercase(alt_doc.specialization) != custom_lowercase(rec_doc.specialization):
-                raise ConflictError(
-                    f"Alternative doctor must match recommended specialization ({rec_doc.specialization})",
-                    "DIFFERENT_SPECIALIZATION",
-                )
-
+        target_doc_id = self._resolve_follow_up_doctor(rec, req)
         is_outside_window = req.appointment_date > rec.recommended_date
         appt = self.book_appointment(
             AppointmentCreate(
@@ -252,6 +271,24 @@ class AppointmentService:
         self.db.commit()
         return appt
 
+    def _resolve_follow_up_doctor(self, rec, req: FollowUpBookRequest) -> str:
+        target_doc_id = req.doctor_id if req.doctor_id is not None else rec.recommended_doctor_id
+        if target_doc_id == rec.recommended_doctor_id:
+            return target_doc_id
+        if not req.patient_approved_alternative_doctor:
+            raise ConflictError(
+                "Switching from recommended doctor requires explicit patient approval",
+                "ALTERNATIVE_DOCTOR_APPROVAL_REQUIRED",
+            )
+        rec_doc = self.doc_service.get_doctor(rec.recommended_doctor_id)
+        alt_doc = self.doc_service.get_doctor(target_doc_id)
+        if custom_lowercase(alt_doc.specialization) != custom_lowercase(rec_doc.specialization):
+            raise ConflictError(
+                f"Alternative doctor must match recommended specialization ({rec_doc.specialization})",
+                "DIFFERENT_SPECIALIZATION",
+            )
+        return target_doc_id
+
     def get_appointment(self, appointment_id: str) -> Appointment:
         appt = self.appt_repo.get_by_id(appointment_id)
         if appt is None:
@@ -259,18 +296,22 @@ class AppointmentService:
         return appt
 
     def _authorize_patient_or_staff(self, appt: Appointment, actor: User) -> None:
-        if actor.role in ("ADMIN", "RECEPTIONIST", "DOCTOR"):
+        if actor.role in STAFF_ROLES:
             return
-        patient = self.patient_repo.get_by_user_id(actor.id)
-        if patient is None or patient.id != appt.patient_id:
-            raise ForbiddenError("Patients can only manage their own appointments", "FORBIDDEN")
+        authorize_patient_record_access(
+            self.patient_repo, actor, appt.patient_id, "Patients can only manage their own appointments"
+        )
+
+    def _require_staff(self, actor: User, message: str) -> None:
+        if actor.role not in STAFF_ROLES:
+            raise ForbiddenError(message, "FORBIDDEN")
 
     def reschedule_appointment(
         self, appointment_id: str, req: AppointmentReschedule, actor: User
     ) -> Appointment:
         appt = self.get_appointment(appointment_id)
         self._authorize_patient_or_staff(appt, actor)
-        if appt.status not in ("SCHEDULED", "REQUIRES_REASSIGNMENT"):
+        if appt.status not in RESCHEDULABLE_APPOINTMENT_STATUSES:
             raise UnprocessableError(
                 f"Cannot reschedule appointment in {appt.status} state", "INVALID_STATE_TRANSITION"
             )
@@ -320,36 +361,17 @@ class AppointmentService:
     def cancel_appointment(self, appointment_id: str, req: AppointmentCancel, actor: User) -> Appointment:
         appt = self.get_appointment(appointment_id)
         self._authorize_patient_or_staff(appt, actor)
-
-        if appt.status in ("COMPLETED", "CANCELLED", "NO_SHOW", "IN_CONSULTATION", "TRANSFERRED_OUT"):
+        if appt.status in NON_CANCELLABLE_APPOINTMENT_STATUSES:
             raise UnprocessableError(
                 f"Cannot cancel appointment in {appt.status} state", "INVALID_STATE_TRANSITION"
             )
-
         if actor.role == "PATIENT":
-            cfg = self.branch_repo.get_settings(appt.branch_id)
-            cutoff_mins = cfg.cancel_cutoff_mins if cfg is not None else 120
-            slot_dt = datetime.strptime(f"{appt.appointment_date} {appt.appointment_time}", "%Y-%m-%d %H:%M")
-            diff_mins = (slot_dt - self._now_naive()).total_seconds() / 60.0
-            if diff_mins < cutoff_mins:
-                raise ForbiddenError(
-                    f"Self-cancellation is not permitted within {cutoff_mins} mins of slot; contact Receptionist",
-                    "CANCELLATION_CUTOFF_PASSED",
-                )
+            self._enforce_cancel_cutoff(appt)
 
         prev_status = appt.status
         appt.status = "CANCELLED"
-
-        if appt.follow_up_id is not None:
-            fu = self.fu_repo.get_by_id(appt.follow_up_id)
-            if fu is not None and fu.status == "BOOKED" and fu.booked_appointment_id == appt.id:
-                fu.status = "RECOMMENDED"
-                fu.booked_appointment_id = None
-
-        q_entry = self.queue_repo.get_by_appointment(appt.id)
-        if q_entry is not None and q_entry.queue_status == "WAITING":
-            q_entry.queue_status = "REMOVED"
-            q_entry.queue_position = 0
+        self._reopen_follow_up_on_cancel(appt)
+        if remove_waiting_queue_entry(self.queue_repo, appt.id):
             self.queue_service.wait_service.recalculate_doctor_queue(appt.branch_id, appt.doctor_id)
 
         self.audit.record(
@@ -373,75 +395,45 @@ class AppointmentService:
         self.db.refresh(appt)
         return appt
 
-    def check_in(self, appointment_id: str, req: CheckInRequest, actor: User) -> dict:
-        if actor.role not in ("RECEPTIONIST", "ADMIN", "DOCTOR"):
-            raise ForbiddenError("Only clinic staff can check in patients", "FORBIDDEN")
-
-        appt = self.get_appointment(appointment_id)
-
-        now_check = self._now_naive()
-        # Multi-branch validation: Appointment booked at Branch A is NOT valid at Branch B
-        if req.checkin_branch_id != appt.branch_id:
-            booked_branch = self.branch_repo.get_by_id(appt.branch_id)
-            branch_name = booked_branch.branch_name if booked_branch is not None else appt.branch_id
-            slot_dt_check = datetime.strptime(f"{appt.appointment_date} {appt.appointment_time}", "%Y-%m-%d %H:%M")
-            cfg_check = self.branch_repo.get_settings(appt.branch_id)
-            grace_check = cfg_check.no_show_grace_mins if cfg_check is not None else 15
-            elapsed_check = (now_check - slot_dt_check).total_seconds() / 60.0
-            within_grace = elapsed_check <= grace_check
-            remaining_grace = int(grace_check - elapsed_check) if within_grace else 0
-            if remaining_grace < 0:
-                remaining_grace = 0
-            alt_slots: list[str] = []
-            if self.branch_repo.get_by_id(req.checkin_branch_id) is not None:
-                alt_slots = self.doc_service.get_available_slots(
-                    appt.doctor_id, req.checkin_branch_id, appt.appointment_date
-                )
-            raise ConflictError(
-                f"Appointment is NOT valid at this branch; booked at '{branch_name}'. "
-                "Guide patient to booked branch or invoke transfer-branch.",
-                "BRANCH_MISMATCH",
-                {
-                    "bookedBranchId": appt.branch_id,
-                    "checkinBranchId": req.checkin_branch_id,
-                    "appointmentId": appt.id,
-                    "withinGracePeriod": within_grace,
-                    "remainingGraceMins": remaining_grace,
-                    "guidedRedirectAvailable": within_grace,
-                    "suggestedAlternateBranchSlots": alt_slots,
-                },
+    def _enforce_cancel_cutoff(self, appt: Appointment) -> None:
+        cfg = self.branch_repo.get_settings(appt.branch_id)
+        cutoff_mins = cfg.cancel_cutoff_mins if cfg is not None else DEFAULT_CANCEL_CUTOFF_MINS
+        slot_dt = datetime.strptime(f"{appt.appointment_date} {appt.appointment_time}", "%Y-%m-%d %H:%M")
+        diff_mins = (slot_dt - self._now_naive()).total_seconds() / 60.0
+        if diff_mins < cutoff_mins:
+            raise ForbiddenError(
+                f"Self-cancellation is not permitted within {cutoff_mins} mins of slot; contact Receptionist",
+                "CANCELLATION_CUTOFF_PASSED",
             )
 
-        if appt.status in ("CHECKED_IN", "WAITING", "IN_CONSULTATION"):
+    def _reopen_follow_up_on_cancel(self, appt: Appointment) -> None:
+        if appt.follow_up_id is None:
+            return
+        fu = self.fu_repo.get_by_id(appt.follow_up_id)
+        if fu is not None and fu.status == "BOOKED" and fu.booked_appointment_id == appt.id:
+            fu.status = "RECOMMENDED"
+            fu.booked_appointment_id = None
+
+    def check_in(self, appointment_id: str, req: CheckInRequest, actor: User) -> dict:
+        self._require_staff(actor, "Only clinic staff can check in patients")
+        appt = self.get_appointment(appointment_id)
+        now = self._now_naive()
+
+        if req.checkin_branch_id != appt.branch_id:
+            self._raise_branch_mismatch(appt, req.checkin_branch_id, now)
+        if appt.status in ALREADY_CHECKED_IN_STATUSES:
             raise ConflictError("Patient is already checked in", "DUPLICATE_CHECK_IN")
         if appt.status != "SCHEDULED":
             raise UnprocessableError(
                 f"Cannot check in appointment in {appt.status} state", "INVALID_STATE_TRANSITION"
             )
 
-        now = now_check
-        slot_dt = datetime.strptime(f"{appt.appointment_date} {appt.appointment_time}", "%Y-%m-%d %H:%M")
-        cfg = self.branch_repo.get_settings(appt.branch_id)
-        early_window = cfg.early_checkin_window_mins if cfg is not None else 30
-        grace_mins = cfg.no_show_grace_mins if cfg is not None else 15
-
-        delta_mins = (now - slot_dt).total_seconds() / 60.0
-        if delta_mins < -early_window:
-            raise BadRequestError(
-                f"Too early for check-in; window opens {early_window} mins before {appt.appointment_time}",
-                "EARLY_CHECK_IN_WINDOW",
-            )
-        if delta_mins > grace_mins:
-            raise UnprocessableError(
-                f"Arrival exceeds {grace_mins}-min grace period; register as WALK_IN or reschedule",
-                "GRACE_PERIOD_EXCEEDED",
-            )
-
+        delta_mins = self._validate_checkin_window(appt, now)
         if delta_mins > 0:
             appt.is_late_arrival = True
 
         appt.status = "WAITING"
-        q_entry = self.queue_service.add_checked_in_appointment(appt, now, priority_level="NORMAL")
+        q_entry = self.queue_service.add_checked_in_appointment(appt, now, priority_level=PRIORITY_NORMAL)
         self.audit.record(actor.id, "PATIENT_CHECKED_IN", "APPOINTMENT", appt.id, new_value="WAITING")
         self.notifier.send(
             NotificationPayload(
@@ -464,13 +456,64 @@ class AppointmentService:
             "estimatedWaitMins": q_entry.estimated_wait_mins,
         }
 
+    def _raise_branch_mismatch(
+        self, appt: Appointment, checkin_branch_id: str, now: datetime
+    ) -> None:
+        booked_branch = self.branch_repo.get_by_id(appt.branch_id)
+        branch_name = booked_branch.branch_name if booked_branch is not None else appt.branch_id
+        slot_dt = datetime.strptime(f"{appt.appointment_date} {appt.appointment_time}", "%Y-%m-%d %H:%M")
+        cfg = self.branch_repo.get_settings(appt.branch_id)
+        grace_mins = cfg.no_show_grace_mins if cfg is not None else DEFAULT_GRACE_PERIOD_MINS
+        elapsed = (now - slot_dt).total_seconds() / 60.0
+        within_grace = elapsed <= grace_mins
+        remaining_grace = int(grace_mins - elapsed) if within_grace else 0
+        if remaining_grace < 0:
+            remaining_grace = 0
+        alt_slots: list[str] = []
+        if self.branch_repo.get_by_id(checkin_branch_id) is not None:
+            alt_slots = self.doc_service.get_available_slots(
+                appt.doctor_id, checkin_branch_id, appt.appointment_date
+            )
+        raise ConflictError(
+            f"Appointment is NOT valid at this branch; booked at '{branch_name}'. "
+            "Guide patient to booked branch or invoke transfer-branch.",
+            "BRANCH_MISMATCH",
+            {
+                "bookedBranchId": appt.branch_id,
+                "checkinBranchId": checkin_branch_id,
+                "appointmentId": appt.id,
+                "withinGracePeriod": within_grace,
+                "remainingGraceMins": remaining_grace,
+                "guidedRedirectAvailable": within_grace,
+                "suggestedAlternateBranchSlots": alt_slots,
+            },
+        )
+
+    def _validate_checkin_window(self, appt: Appointment, now: datetime) -> float:
+        slot_dt = datetime.strptime(f"{appt.appointment_date} {appt.appointment_time}", "%Y-%m-%d %H:%M")
+        cfg = self.branch_repo.get_settings(appt.branch_id)
+        early_window = (
+            cfg.early_checkin_window_mins if cfg is not None else DEFAULT_EARLY_CHECKIN_WINDOW_MINS
+        )
+        grace_mins = cfg.no_show_grace_mins if cfg is not None else DEFAULT_GRACE_PERIOD_MINS
+        delta_mins = (now - slot_dt).total_seconds() / 60.0
+        if delta_mins < -early_window:
+            raise BadRequestError(
+                f"Too early for check-in; window opens {early_window} mins before {appt.appointment_time}",
+                "EARLY_CHECK_IN_WINDOW",
+            )
+        if delta_mins > grace_mins:
+            raise UnprocessableError(
+                f"Arrival exceeds {grace_mins}-min grace period; register as WALK_IN or reschedule",
+                "GRACE_PERIOD_EXCEEDED",
+            )
+        return delta_mins
+
     def transfer_branch(self, appointment_id: str, req: TransferBranchRequest, actor: User) -> dict:
         """Atomically release Branch A's slot (TRANSFERRED_OUT) and book/walk-in at Branch B."""
-        if actor.role not in ("RECEPTIONIST", "ADMIN", "DOCTOR"):
-            raise ForbiddenError("Only clinic staff can transfer appointments across branches", "FORBIDDEN")
-
+        self._require_staff(actor, "Only clinic staff can transfer appointments across branches")
         orig_appt = self.get_appointment(appointment_id)
-        if orig_appt.status not in ("SCHEDULED", "REQUIRES_REASSIGNMENT"):
+        if orig_appt.status not in RESCHEDULABLE_APPOINTMENT_STATUSES:
             raise UnprocessableError(
                 f"Cannot transfer appointment in {orig_appt.status} state", "INVALID_STATE_TRANSITION"
             )
@@ -480,31 +523,50 @@ class AppointmentService:
             raise NotFoundError("Target branch not found", "BRANCH_NOT_FOUND")
 
         orig_doc = self.doc_service.get_doctor(orig_appt.doctor_id)
-        target_doc: Doctor | None = None
+        target_doc = self._resolve_transfer_target_doctor(orig_doc, req)
+
+        orig_appt.status = "TRANSFERRED_OUT"
+        self._notify_transfer(orig_appt, orig_doc, target_doc, req, actor)
+
+        now = self._now_naive()
+        if req.as_walk_in:
+            return self._transfer_as_walk_in(orig_appt, target_doc, req.target_branch_id, now)
+        return self._transfer_as_scheduled(orig_appt, target_doc, req, actor)
+
+    def _resolve_transfer_target_doctor(
+        self, orig_doc: Doctor, req: TransferBranchRequest
+    ) -> Doctor:
         if req.target_doctor_id is not None:
             target_doc = self.doc_service.get_doctor(req.target_doctor_id)
             if not target_doc.is_active or target_doc.availability_status == "UNAVAILABLE":
                 raise ConflictError("Target doctor is unavailable", "DOCTOR_UNAVAILABLE")
-            target_schedules = self.doc_repo.get_schedules(target_doc.id, branch_id=req.target_branch_id)
-            if len(target_schedules) == 0:
+            if len(self.doc_repo.get_schedules(target_doc.id, branch_id=req.target_branch_id)) == 0:
                 raise ConflictError(
                     "Target doctor does not have a schedule at the target branch",
                     "DOCTOR_NOT_AT_TARGET_BRANCH",
                 )
-        else:
-            branch_docs = self.doc_repo.list_doctors(
-                specialization=orig_doc.specialization,
-                available_only=True,
-                branch_id=req.target_branch_id,
-            )
-            if len(branch_docs) == 0:
-                raise ConflictError(
-                    f"No available {orig_doc.specialization} specialist at target branch",
-                    "NO_SPECIALIST_AT_TARGET_BRANCH",
-                )
-            target_doc = branch_docs[0]
+            return target_doc
 
-        orig_appt.status = "TRANSFERRED_OUT"
+        branch_docs = self.doc_repo.list_doctors(
+            specialization=orig_doc.specialization,
+            available_only=True,
+            branch_id=req.target_branch_id,
+        )
+        if len(branch_docs) == 0:
+            raise ConflictError(
+                f"No available {orig_doc.specialization} specialist at target branch",
+                "NO_SPECIALIST_AT_TARGET_BRANCH",
+            )
+        return branch_docs[0]
+
+    def _notify_transfer(
+        self,
+        orig_appt: Appointment,
+        orig_doc: Doctor,
+        target_doc: Doctor,
+        req: TransferBranchRequest,
+        actor: User,
+    ) -> None:
         self.audit.record(
             actor.id,
             "APPOINTMENT_TRANSFERRED_OUT",
@@ -537,38 +599,52 @@ class AppointmentService:
             )
         )
 
-        now = self._now_naive()
-        if req.as_walk_in:
-            new_code = "TRF-" + now.strftime("%Y%m%d%H%M%S") + "-" + str(uuid.uuid4())[:4]
-            new_appt = Appointment(
-                appointment_code=new_code,
-                patient_id=orig_appt.patient_id,
-                doctor_id=target_doc.id,
-                branch_id=req.target_branch_id,
-                follow_up_id=orig_appt.follow_up_id,
-                appointment_date=now.strftime("%Y-%m-%d"),
-                appointment_time=now.strftime("%H:%M"),
-                expected_duration_mins=target_doc.consultation_duration_mins,
-                status="WAITING",
-                booking_type="WALK_IN",
-            )
-            self.appt_repo.create(new_appt)
-            q_entry = self.queue_service.add_checked_in_appointment(new_appt, now, priority_level="WALK_IN")
-            if orig_appt.follow_up_id is not None:
-                fu = self.fu_repo.get_by_id(orig_appt.follow_up_id)
-                if fu is not None:
-                    fu.booked_appointment_id = new_appt.id
-            self.db.commit()
-            return {
-                "transferredFromAppointmentId": orig_appt.id,
-                "newAppointmentId": new_appt.id,
-                "targetBranchId": req.target_branch_id,
-                "targetDoctorId": target_doc.id,
-                "queueEntryId": q_entry.id,
-                "queuePosition": q_entry.queue_position,
-                "estimatedWaitMins": q_entry.estimated_wait_mins,
-            }
+    def _relink_follow_up_appointment(self, follow_up_id: str | None, new_appt_id: str) -> None:
+        if follow_up_id is None:
+            return
+        fu = self.fu_repo.get_by_id(follow_up_id)
+        if fu is not None:
+            fu.booked_appointment_id = new_appt_id
 
+    def _transfer_as_walk_in(
+        self, orig_appt: Appointment, target_doc: Doctor, target_branch_id: str, now: datetime
+    ) -> dict:
+        new_code = "TRF-" + now.strftime("%Y%m%d%H%M%S") + "-" + str(uuid.uuid4())[:4]
+        new_appt = Appointment(
+            appointment_code=new_code,
+            patient_id=orig_appt.patient_id,
+            doctor_id=target_doc.id,
+            branch_id=target_branch_id,
+            follow_up_id=orig_appt.follow_up_id,
+            appointment_date=now.strftime("%Y-%m-%d"),
+            appointment_time=now.strftime("%H:%M"),
+            expected_duration_mins=target_doc.consultation_duration_mins,
+            status="WAITING",
+            booking_type="WALK_IN",
+        )
+        self.appt_repo.create(new_appt)
+        q_entry = self.queue_service.add_checked_in_appointment(
+            new_appt, now, priority_level=PRIORITY_WALK_IN
+        )
+        self._relink_follow_up_appointment(orig_appt.follow_up_id, new_appt.id)
+        self.db.commit()
+        return {
+            "transferredFromAppointmentId": orig_appt.id,
+            "newAppointmentId": new_appt.id,
+            "targetBranchId": target_branch_id,
+            "targetDoctorId": target_doc.id,
+            "queueEntryId": q_entry.id,
+            "queuePosition": q_entry.queue_position,
+            "estimatedWaitMins": q_entry.estimated_wait_mins,
+        }
+
+    def _transfer_as_scheduled(
+        self,
+        orig_appt: Appointment,
+        target_doc: Doctor,
+        req: TransferBranchRequest,
+        actor: User,
+    ) -> dict:
         target_date = req.appointment_date if req.appointment_date is not None else orig_appt.appointment_date
         if req.appointment_time is None:
             slots = self.doc_service.get_available_slots(target_doc.id, req.target_branch_id, target_date)
@@ -592,10 +668,7 @@ class AppointmentService:
             booking_type=orig_appt.booking_type,
             commit=False,
         )
-        if orig_appt.follow_up_id is not None:
-            fu = self.fu_repo.get_by_id(orig_appt.follow_up_id)
-            if fu is not None:
-                fu.booked_appointment_id = new_appt.id
+        self._relink_follow_up_appointment(orig_appt.follow_up_id, new_appt.id)
         self.db.commit()
         return {
             "transferredFromAppointmentId": orig_appt.id,

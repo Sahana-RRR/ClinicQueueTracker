@@ -7,6 +7,18 @@ from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, Te
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+from app.utils.constants import (
+    DEFAULT_CANCEL_CUTOFF_MINS,
+    DEFAULT_CLINIC_CLOSE_TIME,
+    DEFAULT_CLINIC_OPEN_TIME,
+    DEFAULT_CONSULTATION_DURATION_MINS,
+    DEFAULT_CROSS_BRANCH_TRAVEL_BUFFER_MINS,
+    DEFAULT_EARLY_CHECKIN_WINDOW_MINS,
+    DEFAULT_FOLLOW_UP_VALIDITY_DAYS,
+    DEFAULT_GRACE_PERIOD_MINS,
+    DEFAULT_WAIT_NOTIFY_THRESHOLD_MINS,
+    PRIORITY_RANKS,  # noqa: F401 - re-exported for backward compatibility
+)
 from app.utils.time_utils import clinic_now_naive
 
 
@@ -16,14 +28,6 @@ def generate_uuid() -> str:
 
 def utc_now() -> datetime:
     return clinic_now_naive()
-
-
-PRIORITY_RANKS = {
-    "EMERGENCY": 4,
-    "HIGH": 3,
-    "NORMAL": 2,
-    "WALK_IN": 1,
-}
 
 
 class Branch(Base):
@@ -70,7 +74,9 @@ class Doctor(Base):
     user_id: Mapped[str] = mapped_column(String(36), ForeignKey("users.id"), unique=True, nullable=False)
     full_name: Mapped[str] = mapped_column(String(120), nullable=False)
     specialization: Mapped[str] = mapped_column(String(100), nullable=False, index=True)
-    consultation_duration_mins: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    consultation_duration_mins: Mapped[int] = mapped_column(
+        Integer, default=DEFAULT_CONSULTATION_DURATION_MINS, nullable=False
+    )
     availability_status: Mapped[str] = mapped_column(
         String(20), default="AVAILABLE", nullable=False
     )  # AVAILABLE | BUSY | ON_BREAK | UNAVAILABLE
@@ -107,14 +113,22 @@ class ClinicSettings(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     branch_id: Mapped[str] = mapped_column(String(36), ForeignKey("branches.id"), unique=True, nullable=False)
-    clinic_open_time: Mapped[str] = mapped_column(String(5), default="09:00", nullable=False)
-    clinic_close_time: Mapped[str] = mapped_column(String(5), default="20:00", nullable=False)
-    no_show_grace_mins: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
-    early_checkin_window_mins: Mapped[int] = mapped_column(Integer, default=30, nullable=False)
-    cancel_cutoff_mins: Mapped[int] = mapped_column(Integer, default=120, nullable=False)
-    cross_branch_travel_buffer_mins: Mapped[int] = mapped_column(Integer, default=60, nullable=False)
-    follow_up_validity_days: Mapped[int] = mapped_column(Integer, default=90, nullable=False)
-    wait_notify_threshold_mins: Mapped[int] = mapped_column(Integer, default=5, nullable=False)
+    clinic_open_time: Mapped[str] = mapped_column(String(5), default=DEFAULT_CLINIC_OPEN_TIME, nullable=False)
+    clinic_close_time: Mapped[str] = mapped_column(String(5), default=DEFAULT_CLINIC_CLOSE_TIME, nullable=False)
+    no_show_grace_mins: Mapped[int] = mapped_column(Integer, default=DEFAULT_GRACE_PERIOD_MINS, nullable=False)
+    early_checkin_window_mins: Mapped[int] = mapped_column(
+        Integer, default=DEFAULT_EARLY_CHECKIN_WINDOW_MINS, nullable=False
+    )
+    cancel_cutoff_mins: Mapped[int] = mapped_column(Integer, default=DEFAULT_CANCEL_CUTOFF_MINS, nullable=False)
+    cross_branch_travel_buffer_mins: Mapped[int] = mapped_column(
+        Integer, default=DEFAULT_CROSS_BRANCH_TRAVEL_BUFFER_MINS, nullable=False
+    )
+    follow_up_validity_days: Mapped[int] = mapped_column(
+        Integer, default=DEFAULT_FOLLOW_UP_VALIDITY_DAYS, nullable=False
+    )
+    wait_notify_threshold_mins: Mapped[int] = mapped_column(
+        Integer, default=DEFAULT_WAIT_NOTIFY_THRESHOLD_MINS, nullable=False
+    )
 
 
 class Appointment(Base):
@@ -147,7 +161,9 @@ class Appointment(Base):
     )
     appointment_date: Mapped[str] = mapped_column(String(10), nullable=False, index=True)  # YYYY-MM-DD
     appointment_time: Mapped[str] = mapped_column(String(5), nullable=False)               # HH:MM
-    expected_duration_mins: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    expected_duration_mins: Mapped[int] = mapped_column(
+        Integer, default=DEFAULT_CONSULTATION_DURATION_MINS, nullable=False
+    )
     status: Mapped[str] = mapped_column(String(32), default="SCHEDULED", nullable=False, index=True)
     booking_type: Mapped[str] = mapped_column(String(20), default="SCHEDULED", nullable=False)
     is_late_arrival: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
@@ -191,7 +207,9 @@ class QueueEntry(Base):
     queue_position: Mapped[int] = mapped_column(Integer, nullable=False)
     priority_level: Mapped[str] = mapped_column(String(20), default="NORMAL", nullable=False)
     priority_rank: Mapped[int] = mapped_column(Integer, default=2, nullable=False)
-    expected_duration_mins: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    expected_duration_mins: Mapped[int] = mapped_column(
+        Integer, default=DEFAULT_CONSULTATION_DURATION_MINS, nullable=False
+    )
     arrival_time: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
     estimated_wait_mins: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_notified_wait_mins: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -212,7 +230,9 @@ class Consultation(Base):
     branch_id: Mapped[str] = mapped_column(String(36), ForeignKey("branches.id"), nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    expected_duration_mins: Mapped[int] = mapped_column(Integer, default=15, nullable=False)
+    expected_duration_mins: Mapped[int] = mapped_column(
+        Integer, default=DEFAULT_CONSULTATION_DURATION_MINS, nullable=False
+    )
     actual_duration_mins: Mapped[int | None] = mapped_column(Integer, nullable=True)
     delay_mins: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     status: Mapped[str] = mapped_column(String(20), default="IN_PROGRESS", nullable=False)

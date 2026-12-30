@@ -20,11 +20,20 @@ from app.schemas.api_schemas import (
     PatientUpdate,
 )
 from app.services.branch_patient_doctor_service import BranchService, DoctorService, PatientService
+from app.utils.constants import (
+    ADMIN_ONLY_LIST,
+    ADMIN_RECEPTIONIST_LIST,
+    DOCTOR_ADMIN_LIST,
+    ROLE_ADMIN,
+    ROLE_DOCTOR,
+    ROLE_PATIENT,
+    STAFF_LIST,
+)
 from app.utils.exceptions import ForbiddenError
 
 
 def _authorize_doctor_self_or_admin(db: Session, doctor_id: str, actor: User) -> None:
-    if actor.role == "ADMIN":
+    if actor.role == ROLE_ADMIN:
         return
     doc = DoctorRepository(db).get_by_id(doctor_id)
     if doc is None or doc.user_id != actor.id:
@@ -41,7 +50,7 @@ router = APIRouter(prefix="/api", tags=["Branches, Patients & Doctors"])
 def create_branch(
     req: BranchCreate,
     db: Session = Depends(get_db),
-    _admin: User = Depends(require_roles(["ADMIN"])),
+    _admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
 ):
     return BranchService(db).create_branch(req)
 
@@ -71,7 +80,7 @@ def update_branch_settings(
     branch_id: str,
     req: BranchSettingsUpdate,
     db: Session = Depends(get_db),
-    _admin: User = Depends(require_roles(["ADMIN"])),
+    _admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
 ):
     cfg = BranchService(db).update_settings(branch_id, req)
     return {
@@ -88,7 +97,7 @@ def close_branch(
     branch_id: str,
     req: BranchCloseRequest,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(["ADMIN"])),
+    admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
     notifier: INotificationService = Depends(get_notification_service),
 ):
     return BranchService(db).close_branch(branch_id, req, actor_id=admin.id, notifier=notifier)
@@ -99,7 +108,7 @@ def close_branch(
 def create_patient(
     req: PatientCreate,
     db: Session = Depends(get_db),
-    staff: User = Depends(require_roles(["ADMIN", "RECEPTIONIST"])),
+    staff: User = Depends(require_roles(ADMIN_RECEPTIONIST_LIST)),
 ):
     p = PatientService(db).register_patient(req, actor_id=staff.id)
     return {"patientId": p.id, "fullName": p.full_name, "phone": p.phone, "email": p.email}
@@ -109,7 +118,7 @@ def create_patient(
 def search_patients(
     query: str = Query(default=""),
     db: Session = Depends(get_db),
-    _staff: User = Depends(require_roles(["ADMIN", "RECEPTIONIST", "DOCTOR"])),
+    _staff: User = Depends(require_roles(STAFF_LIST)),
 ):
     matches = PatientService(db).search_patients(query)
     out: list[dict] = []
@@ -135,7 +144,7 @@ def get_patient(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    if user.role == "PATIENT":
+    if user.role == ROLE_PATIENT:
         own = PatientRepository(db).get_by_user_id(user.id)
         if own is None or own.id != patient_id:
             raise ForbiddenError("Patients can only view their own profile", "FORBIDDEN")
@@ -181,9 +190,9 @@ def get_patient_history(
         own = PatientRepository(db).get_by_user_id(user.id)
         if own is None or own.id != patient_id:
             raise ForbiddenError("Patients can only view their own history", "FORBIDDEN")
-    include_notes = user.role in ("PATIENT", "DOCTOR")
+    include_notes = user.role in (ROLE_PATIENT, ROLE_DOCTOR)
     viewer_doctor_id: str | None = None
-    if user.role == "DOCTOR":
+    if user.role == ROLE_DOCTOR:
         doc = DoctorRepository(db).get_by_user_id(user.id)
         viewer_doctor_id = doc.id if doc is not None else "__none__"
     return PatientService(db).get_history(
@@ -198,7 +207,7 @@ def get_patient_history(
 def register_doctor(
     req: DoctorCreate,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(["ADMIN"])),
+    admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
 ):
     return DoctorService(db).register_doctor(req, actor_id=admin.id)
 
@@ -236,7 +245,7 @@ def add_doctor_schedule(
     doctor_id: str,
     req: DoctorScheduleCreate,
     db: Session = Depends(get_db),
-    staff: User = Depends(require_roles(["ADMIN", "DOCTOR"])),
+    staff: User = Depends(require_roles(DOCTOR_ADMIN_LIST)),
 ):
     _authorize_doctor_self_or_admin(db, doctor_id, staff)
     s = DoctorService(db).add_schedule(doctor_id, req, actor_id=staff.id)
@@ -255,7 +264,7 @@ def add_doctor_break(
     doctor_id: str,
     req: DoctorBreakCreate,
     db: Session = Depends(get_db),
-    staff: User = Depends(require_roles(["ADMIN", "DOCTOR"])),
+    staff: User = Depends(require_roles(DOCTOR_ADMIN_LIST)),
     notifier: INotificationService = Depends(get_notification_service),
 ):
     _authorize_doctor_self_or_admin(db, doctor_id, staff)
@@ -267,7 +276,7 @@ def update_doctor_availability(
     doctor_id: str,
     req: DoctorAvailabilityUpdate,
     db: Session = Depends(get_db),
-    staff: User = Depends(require_roles(["ADMIN", "DOCTOR"])),
+    staff: User = Depends(require_roles(DOCTOR_ADMIN_LIST)),
     notifier: INotificationService = Depends(get_notification_service),
 ):
     _authorize_doctor_self_or_admin(db, doctor_id, staff)
@@ -278,7 +287,7 @@ def update_doctor_availability(
 def deactivate_doctor(
     doctor_id: str,
     db: Session = Depends(get_db),
-    admin: User = Depends(require_roles(["ADMIN"])),
+    admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
 ):
     return DoctorService(db).deactivate_doctor(doctor_id, actor_id=admin.id)
 

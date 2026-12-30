@@ -10,6 +10,28 @@ from app.models.domain_models import Appointment, FollowUpRecommendation
 from tests.conftest import auth_headers
 
 
+def _complete_walk_in_consultation(
+    client, recep_headers, doctor_headers, patient_id, doctor_id, branch_id, outcome_notes
+) -> str:
+    walk_in = client.post(
+        "/api/queue/walk-in",
+        headers=recep_headers,
+        json={"patient_id": patient_id, "doctor_id": doctor_id, "branch_id": branch_id},
+    ).json()
+    assert walk_in["queuePosition"] == 1
+    cid = client.post(
+        f"/api/doctors/{doctor_id}/consultations/start",
+        headers=doctor_headers,
+        json={"branch_id": branch_id},
+    ).json()["consultationId"]
+    client.post(
+        f"/api/consultations/{cid}/complete",
+        headers=doctor_headers,
+        json={"outcome_notes": outcome_notes},
+    )
+    return cid
+
+
 def _book_slot(client, token, patient_id, doctor_id, branch_id, date_str, time_str):
     return client.post(
         "/api/appointments",
@@ -130,14 +152,9 @@ def test_second_book_on_booked_follow_up_is_refused(clinic_setup):
     ba = clinic_setup["branch_a"]["branchId"]
     dk = clinic_setup["dr_kumar"]["doctorId"]
 
-    w = client.post(
-        "/api/queue/walk-in",
-        headers=rh,
-        json={"patient_id": clinic_setup["p1"]["patientId"], "doctor_id": dk, "branch_id": ba},
-    ).json()
-    assert w["queuePosition"] == 1
-    cid = client.post(f"/api/doctors/{dk}/consultations/start", headers=kh, json={"branch_id": ba}).json()["consultationId"]
-    client.post(f"/api/consultations/{cid}/complete", headers=kh, json={"outcome_notes": "Initial review"})
+    cid = _complete_walk_in_consultation(
+        client, rh, kh, clinic_setup["p1"]["patientId"], dk, ba, "Initial review"
+    )
 
     fu_date = (datetime.now() + timedelta(days=7)).strftime("%Y-%m-%d")
     fu = client.post(
@@ -259,13 +276,9 @@ def test_note_privacy_and_cross_doctor_rbac_and_avg_wait(clinic_setup):
     dk = clinic_setup["dr_kumar"]["doctorId"]
     p1_id = clinic_setup["p1"]["patientId"]
 
-    client.post(
-        "/api/queue/walk-in",
-        headers=rh,
-        json={"patient_id": p1_id, "doctor_id": dk, "branch_id": ba},
+    cid = _complete_walk_in_consultation(
+        client, rh, kh, p1_id, dk, ba, "Confidential cardiac note"
     )
-    cid = client.post(f"/api/doctors/{dk}/consultations/start", headers=kh, json={"branch_id": ba}).json()["consultationId"]
-    client.post(f"/api/consultations/{cid}/complete", headers=kh, json={"outcome_notes": "Confidential cardiac note"})
 
     # Receptionist history must NOT contain outcomeNotes
     rec_hist = client.get(f"/api/patients/{p1_id}/history", headers=rh).json()

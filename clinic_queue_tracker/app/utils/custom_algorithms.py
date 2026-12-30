@@ -201,10 +201,13 @@ def minutes_to_time(total_mins: int) -> str:
     return h_str + ":" + m_str
 
 
+from app.utils.constants import DEFAULT_CONSULTATION_DURATION_MINS, MIN_ACTIVE_REMAINING_FLOOR_MINS
+
+
 def calculate_waiting_times_manual(
     active_remaining_mins: int,
     waiting_entries: list[Any],
-    floor_mins: int = 3,
+    floor_mins: int = MIN_ACTIVE_REMAINING_FLOOR_MINS,
 ) -> list[tuple[Any, int]]:
     """Compute cumulative waiting times via explicit iteration (no sum/max/min).
 
@@ -222,7 +225,11 @@ def calculate_waiting_times_manual(
         prev_wait = entry.estimated_wait_mins
         entry.estimated_wait_mins = cumulative_wait
         deltas.append((entry, prev_wait))
-        duration = entry.expected_duration_mins if hasattr(entry, "expected_duration_mins") else 15
+        duration = (
+            entry.expected_duration_mins
+            if hasattr(entry, "expected_duration_mins")
+            else DEFAULT_CONSULTATION_DURATION_MINS
+        )
         cumulative_wait = cumulative_wait + duration
         idx = idx + 1
     return deltas

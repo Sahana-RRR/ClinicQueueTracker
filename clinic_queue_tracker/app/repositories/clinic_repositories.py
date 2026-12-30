@@ -19,7 +19,30 @@ from app.models.domain_models import (
     QueueEntry,
     User,
 )
-from app.utils.custom_algorithms import custom_contains_ignore_case, custom_sort_by_key
+from app.utils.constants import (
+    ACTIVE_CONSULTATION_STATUSES,
+    ACTIVE_QUEUE_STATUSES,
+    INACTIVE_DOCTOR_SLOT_STATUSES,
+    INACTIVE_PATIENT_SLOT_STATUSES,
+    PENDING_FOLLOW_UP_STATUSES,
+    REASSIGNABLE_APPOINTMENT_STATUSES,
+)
+from app.utils.custom_algorithms import (
+    custom_contains_ignore_case,
+    custom_sort_by_key,
+    list_contains,
+)
+
+
+def _exclude_statuses(rows: list, excluded: tuple[str, ...]) -> list:
+    """Return items whose status is not present in excluded."""
+    result: list = []
+    idx = 0
+    while idx < len(rows):
+        if rows[idx].status not in excluded:
+            result.append(rows[idx])
+        idx = idx + 1
+    return result
 
 
 class BranchRepository:
@@ -141,49 +164,50 @@ class DoctorRepository:
         include_inactive: bool = False,
     ) -> list[Doctor]:
         all_docs = list(self.db.execute(select(Doctor)).scalars().all())
-        branch_doc_ids: list[str] = []
-        if branch_id is not None:
-            schedules = list(
-                self.db.execute(
-                    select(DoctorSchedule).where(DoctorSchedule.branch_id == branch_id)
-                )
-                .scalars()
-                .all()
-            )
-            s_idx = 0
-            while s_idx < len(schedules):
-                branch_doc_ids.append(schedules[s_idx].doctor_id)
-                s_idx = s_idx + 1
-
-        filtered: list[Doctor] = []
+        branch_doc_ids = self._doctor_ids_for_branch(branch_id) if branch_id is not None else None
+        matches: list[Doctor] = []
         idx = 0
         while idx < len(all_docs):
             doc = all_docs[idx]
-            if not include_inactive and not doc.is_active:
-                idx = idx + 1
-                continue
-            if available_only and doc.availability_status != "AVAILABLE":
-                idx = idx + 1
-                continue
-            if specialization is not None and not custom_contains_ignore_case(
-                doc.specialization, specialization
+            if self._matches_doctor_filters(
+                doc, specialization, available_only, include_inactive, branch_doc_ids
             ):
-                idx = idx + 1
-                continue
-            if branch_id is not None:
-                found_in_branch = False
-                b_idx = 0
-                while b_idx < len(branch_doc_ids):
-                    if branch_doc_ids[b_idx] == doc.id:
-                        found_in_branch = True
-                        break
-                    b_idx = b_idx + 1
-                if not found_in_branch:
-                    idx = idx + 1
-                    continue
-            filtered.append(doc)
+                matches.append(doc)
             idx = idx + 1
-        return filtered
+        return matches
+
+    def _doctor_ids_for_branch(self, branch_id: str) -> list[str]:
+        schedules = list(
+            self.db.execute(select(DoctorSchedule).where(DoctorSchedule.branch_id == branch_id))
+            .scalars()
+            .all()
+        )
+        doc_ids: list[str] = []
+        idx = 0
+        while idx < len(schedules):
+            doc_ids.append(schedules[idx].doctor_id)
+            idx = idx + 1
+        return doc_ids
+
+    def _matches_doctor_filters(
+        self,
+        doc: Doctor,
+        specialization: str | None,
+        available_only: bool,
+        include_inactive: bool,
+        branch_doc_ids: list[str] | None,
+    ) -> bool:
+        if not include_inactive and not doc.is_active:
+            return False
+        if available_only and doc.availability_status != "AVAILABLE":
+            return False
+        if specialization is not None and not custom_contains_ignore_case(
+            doc.specialization, specialization
+        ):
+            return False
+        if branch_doc_ids is not None and not list_contains(branch_doc_ids, doc.id):
+            return False
+        return True
 
     def add_schedule(self, sched: DoctorSchedule) -> DoctorSchedule:
         self.db.add(sched)
@@ -230,18 +254,7 @@ class AppointmentRepository:
             Appointment.appointment_date == appointment_date,
         )
         rows = list(self.db.execute(stmt).scalars().all())
-        active: list[Appointment] = []
-        idx = 0
-        while idx < len(rows):
-            if rows[idx].status not in (
-                "CANCELLED",
-                "NO_SHOW",
-                "LEFT_WITHOUT_CONSULTATION",
-                "TRANSFERRED_OUT",
-            ):
-                active.append(rows[idx])
-            idx = idx + 1
-        return active
+        return _exclude_statuses(rows, INACTIVE_DOCTOR_SLOT_STATUSES)
 
     def get_active_for_doctor_all_branches_on_date(
         self, doctor_id: str, appointment_date: str
@@ -251,18 +264,7 @@ class AppointmentRepository:
             Appointment.appointment_date == appointment_date,
         )
         rows = list(self.db.execute(stmt).scalars().all())
-        active: list[Appointment] = []
-        idx = 0
-        while idx < len(rows):
-            if rows[idx].status not in (
-                "CANCELLED",
-                "NO_SHOW",
-                "LEFT_WITHOUT_CONSULTATION",
-                "TRANSFERRED_OUT",
-            ):
-                active.append(rows[idx])
-            idx = idx + 1
-        return active
+        return _exclude_statuses(rows, INACTIVE_DOCTOR_SLOT_STATUSES)
 
     def get_active_for_patient_on_date(self, patient_id: str, appointment_date: str) -> list[Appointment]:
         stmt = select(Appointment).where(
@@ -270,19 +272,7 @@ class AppointmentRepository:
             Appointment.appointment_date == appointment_date,
         )
         rows = list(self.db.execute(stmt).scalars().all())
-        active: list[Appointment] = []
-        idx = 0
-        while idx < len(rows):
-            if rows[idx].status not in (
-                "CANCELLED",
-                "NO_SHOW",
-                "LEFT_WITHOUT_CONSULTATION",
-                "TRANSFERRED_OUT",
-                "COMPLETED",
-            ):
-                active.append(rows[idx])
-            idx = idx + 1
-        return active
+        return _exclude_statuses(rows, INACTIVE_PATIENT_SLOT_STATUSES)
 
     def list_by_patient(self, patient_id: str) -> list[Appointment]:
         stmt = select(Appointment).where(Appointment.patient_id == patient_id)
@@ -315,7 +305,7 @@ class AppointmentRepository:
         active: list[Appointment] = []
         idx = 0
         while idx < len(rows):
-            if rows[idx].status in ("SCHEDULED", "CHECKED_IN", "WAITING"):
+            if rows[idx].status in REASSIGNABLE_APPOINTMENT_STATUSES:
                 active.append(rows[idx])
             idx = idx + 1
         return active
@@ -351,7 +341,7 @@ class FollowUpRepository:
         idx = 0
         while idx < len(rows):
             if status == "PENDING":
-                if rows[idx].status in ("RECOMMENDED", "PENDING", "MISSED", "BOOKED"):
+                if rows[idx].status in PENDING_FOLLOW_UP_STATUSES:
                     filtered.append(rows[idx])
             elif rows[idx].status == status:
                 filtered.append(rows[idx])
@@ -402,7 +392,7 @@ class QueueRepository:
         active: list[QueueEntry] = []
         idx = 0
         while idx < len(rows):
-            if rows[idx].queue_status in ("WAITING", "IN_CONSULTATION"):
+            if rows[idx].queue_status in ACTIVE_QUEUE_STATUSES:
                 active.append(rows[idx])
             idx = idx + 1
         return custom_sort_by_key(active, lambda q: q.queue_position, descending=False)
@@ -429,7 +419,7 @@ class ConsultationRepository:
         rows = list(self.db.execute(stmt).scalars().all())
         idx = 0
         while idx < len(rows):
-            if rows[idx].status in ("IN_PROGRESS", "DELAYED"):
+            if rows[idx].status in ACTIVE_CONSULTATION_STATUSES:
                 return rows[idx]
             idx = idx + 1
         return None

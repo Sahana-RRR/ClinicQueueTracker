@@ -22,6 +22,7 @@ from app.schemas.api_schemas import (
 )
 from app.services.consultation_service import ConsultationService
 from app.services.queue_service import QueueManagementService
+from app.utils.constants import STAFF_LIST
 from app.utils.exceptions import ForbiddenError, NotFoundError
 
 router = APIRouter(prefix="/api", tags=["Queue & Consultations"])
@@ -101,7 +102,7 @@ def get_doctor_queue(
     doctor_id: str,
     branch_id: str = Query(alias="branchId"),
     db: Session = Depends(get_db),
-    _staff: User = Depends(require_roles(["ADMIN", "RECEPTIONIST", "DOCTOR"])),
+    _staff: User = Depends(require_roles(STAFF_LIST)),
     notifier: INotificationService = Depends(get_notification_service),
 ):
     return QueueManagementService(db, notifier).get_doctor_queue(branch_id, doctor_id)

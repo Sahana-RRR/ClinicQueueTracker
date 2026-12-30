@@ -12,6 +12,7 @@ from app.schemas.api_schemas import NoShowSweepRequest
 from app.services.audit_service import AuditLogService
 from app.services.report_service import ReportService
 from app.services.rule_engine import RuleEngineService
+from app.utils.constants import ADMIN_ONLY_LIST, ADMIN_RECEPTIONIST_LIST, STAFF_LIST
 
 router = APIRouter(prefix="/api", tags=["Rules, Notifications, Reports & Audit"])
 
@@ -46,7 +47,7 @@ def get_my_notifications(
 def run_no_show_sweep(
     req: NoShowSweepRequest,
     db: Session = Depends(get_db),
-    staff: User = Depends(require_roles(["ADMIN", "RECEPTIONIST"])),
+    staff: User = Depends(require_roles(ADMIN_RECEPTIONIST_LIST)),
     notifier: INotificationService = Depends(get_notification_service),
 ):
     return RuleEngineService(db, notifier).run_no_show_sweep(
@@ -60,7 +61,7 @@ def run_no_show_sweep(
 @router.post("/admin/rules/detect-delays")
 def run_delay_detection(
     db: Session = Depends(get_db),
-    staff: User = Depends(require_roles(["ADMIN", "RECEPTIONIST", "DOCTOR"])),
+    staff: User = Depends(require_roles(STAFF_LIST)),
     notifier: INotificationService = Depends(get_notification_service),
 ):
     return RuleEngineService(db, notifier).detect_overtime_consultations(actor_id=staff.id)
@@ -71,7 +72,7 @@ def get_daily_report(
     date: str = Query(),
     branch_id: str | None = Query(default=None, alias="branchId"),
     db: Session = Depends(get_db),
-    _staff: User = Depends(require_roles(["ADMIN", "DOCTOR", "RECEPTIONIST"])),
+    _staff: User = Depends(require_roles(STAFF_LIST)),
 ):
     return ReportService(db).get_daily_report(date, branch_id=branch_id)
 
@@ -79,7 +80,7 @@ def get_daily_report(
 @router.get("/reports/doctors/performance")
 def get_doctor_performance(
     db: Session = Depends(get_db),
-    _staff: User = Depends(require_roles(["ADMIN"])),
+    _staff: User = Depends(require_roles(ADMIN_ONLY_LIST)),
 ):
     return ReportService(db).get_doctor_performance()
 
@@ -89,7 +90,7 @@ def get_follow_up_compliance_report(
     from_date: str | None = Query(default=None, alias="from"),
     to_date: str | None = Query(default=None, alias="to"),
     db: Session = Depends(get_db),
-    _staff: User = Depends(require_roles(["ADMIN", "DOCTOR", "RECEPTIONIST"])),
+    _staff: User = Depends(require_roles(STAFF_LIST)),
 ):
     return ReportService(db).get_follow_up_compliance_report(
         from_date=from_date, to_date=to_date
@@ -101,7 +102,7 @@ def get_audit_logs(
     entity_type: str | None = Query(default=None, alias="entityType"),
     limit: int = Query(default=50, ge=1, le=200),
     db: Session = Depends(get_db),
-    _admin: User = Depends(require_roles(["ADMIN"])),
+    _admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
 ):
     rows = AuditLogService(db).list_recent(entity_type=entity_type, limit=limit)
     out: list[dict] = []

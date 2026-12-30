@@ -7,9 +7,9 @@ from pydantic import ValidationError
 from app.database import Base, SessionLocal, engine
 from app.models.domain_models import User
 from app.repositories.clinic_repositories import (
-    AppointmentRepository,
     DoctorRepository,
     PatientRepository,
+    UserRepository,
 )
 from app.schemas.api_schemas import (
     AppointmentCreate,
@@ -25,9 +25,11 @@ from app.services.appointment_service import AppointmentService
 from app.services.auth_service import AuthService
 from app.services.branch_patient_doctor_service import BranchService, DoctorService, PatientService
 from app.services.consultation_service import ConsultationService
+from app.services.follow_up_service import FollowUpService
 from app.services.notification_service import CompositeNotificationService, ConsoleNotificationService
 from app.services.queue_service import QueueManagementService
 from app.services.report_service import ReportService
+from app.utils.constants import ROLE_ADMIN, ROLE_DOCTOR, ROLE_RECEPTIONIST
 from app.utils.custom_algorithms import custom_trim
 from app.utils.exceptions import AppException
 
@@ -134,6 +136,42 @@ def run_doctor_menu(db, user: User) -> None:
             print(f"[ERROR] {exc}")
 
 
+def _prompt_book_appointment(db, notifier, user: User) -> None:
+    patient_id = prompt_input("Patient ID: ")
+    doctor_id = prompt_input("Doctor ID: ")
+    branch_id = prompt_input("Branch ID: ")
+    appt_date = prompt_input("Date (YYYY-MM-DD): ")
+    appt_time = prompt_input("Time (HH:MM): ")
+    appt = AppointmentService(db, notifier).book_appointment(
+        AppointmentCreate(
+            patient_id=patient_id,
+            doctor_id=doctor_id,
+            branch_id=branch_id,
+            appointment_date=appt_date,
+            appointment_time=appt_time,
+        ),
+        user,
+    )
+    print("Booked:", appt.id, appt.appointment_code)
+
+
+def _prompt_register_emergency(db, notifier, user: User) -> None:
+    patient_id = prompt_input("Patient ID: ")
+    doctor_id = prompt_input("Doctor ID: ")
+    branch_id = prompt_input("Branch ID: ")
+    confirmer_id = prompt_input("Confirming Clinical Staff User ID: ")
+    result = QueueManagementService(db, notifier).register_emergency(
+        EmergencyQueueRequest(
+            patient_id=patient_id,
+            doctor_id=doctor_id,
+            branch_id=branch_id,
+            confirmed_by_staff_id=confirmer_id,
+        ),
+        user,
+    )
+    print(result)
+
+
 def run_receptionist_menu(db, user: User) -> None:
     notifier = get_notifier(db)
     while True:
@@ -147,58 +185,29 @@ def run_receptionist_menu(db, user: User) -> None:
         choice = prompt_input("Select option: ")
         try:
             if choice == "1":
-                q = prompt_input("Name/Phone/Email: ")
-                pts = PatientService(db).search_patients(q)
+                query_text = prompt_input("Name/Phone/Email: ")
+                patients = PatientService(db).search_patients(query_text)
                 idx = 0
-                while idx < len(pts):
-                    print(f"- {pts[idx].full_name} ({pts[idx].phone}) ID={pts[idx].id}")
+                while idx < len(patients):
+                    print(f"- {patients[idx].full_name} ({patients[idx].phone}) ID={patients[idx].id}")
                     idx = idx + 1
             elif choice == "2":
-                pid = prompt_input("Patient ID: ")
-                did = prompt_input("Doctor ID: ")
-                bid = prompt_input("Branch ID: ")
-                dt = prompt_input("Date (YYYY-MM-DD): ")
-                tm = prompt_input("Time (HH:MM): ")
-                appt = AppointmentService(db, notifier).book_appointment(
-                    AppointmentCreate(
-                        patient_id=pid,
-                        doctor_id=did,
-                        branch_id=bid,
-                        appointment_date=dt,
-                        appointment_time=tm,
-                    ),
-                    user,
-                )
-                print("Booked:", appt.id, appt.appointment_code)
+                _prompt_book_appointment(db, notifier, user)
             elif choice == "3":
-                aid = prompt_input("Appointment ID: ")
-                bid = prompt_input("Check-In Branch ID: ")
-                print(AppointmentService(db, notifier).check_in(aid, CheckInRequest(checkin_branch_id=bid), user))
+                appt_id = prompt_input("Appointment ID: ")
+                branch_id = prompt_input("Check-In Branch ID: ")
+                print(AppointmentService(db, notifier).check_in(appt_id, CheckInRequest(checkin_branch_id=branch_id), user))
             elif choice == "4":
-                pid = prompt_input("Patient ID: ")
-                did = prompt_input("Doctor ID: ")
-                bid = prompt_input("Branch ID: ")
+                patient_id = prompt_input("Patient ID: ")
+                doctor_id = prompt_input("Doctor ID: ")
+                branch_id = prompt_input("Branch ID: ")
                 print(
                     QueueManagementService(db, notifier).register_walk_in(
-                        WalkInRequest(patient_id=pid, doctor_id=did, branch_id=bid), user
+                        WalkInRequest(patient_id=patient_id, doctor_id=doctor_id, branch_id=branch_id), user
                     )
                 )
             elif choice == "5":
-                pid = prompt_input("Patient ID: ")
-                did = prompt_input("Doctor ID: ")
-                bid = prompt_input("Branch ID: ")
-                conf = prompt_input("Confirming Clinical Staff User ID: ")
-                print(
-                    QueueManagementService(db, notifier).register_emergency(
-                        EmergencyQueueRequest(
-                            patient_id=pid,
-                            doctor_id=did,
-                            branch_id=bid,
-                            confirmed_by_staff_id=conf,
-                        ),
-                        user,
-                    )
-                )
+                _prompt_register_emergency(db, notifier, user)
             elif choice == "0":
                 return
         except AppException as exc:
@@ -229,10 +238,6 @@ def run_patient_menu(db, user: User) -> None:
             elif choice == "2":
                 print(PatientService(db).get_history(patient.id))
             elif choice == "3":
-                fus = AppointmentRepository(db)
-                _ = fus
-                from app.services.follow_up_service import FollowUpService
-
                 rows = FollowUpService(db, notifier).list_patient_follow_ups(patient.id)
                 idx = 0
                 while idx < len(rows):
@@ -247,6 +252,48 @@ def run_patient_menu(db, user: User) -> None:
             print(f"[ERROR {exc.error_code}] {exc.message}")
 
 
+def _handle_login(db) -> None:
+    email = prompt_input("Email: ")
+    pw = prompt_input("Password: ")
+    try:
+        auth = AuthService(db).login(LoginRequest(email=email, password=pw))
+        user = UserRepository(db).get_by_id(auth["userId"])
+        if user is None:
+            return
+        if user.role == ROLE_ADMIN:
+            run_admin_menu(db, user)
+        elif user.role == ROLE_DOCTOR:
+            run_doctor_menu(db, user)
+        elif user.role == ROLE_RECEPTIONIST:
+            run_receptionist_menu(db, user)
+        else:
+            run_patient_menu(db, user)
+    except ValidationError as exc:
+        print_validation_errors("LOGIN FAILED", exc)
+    except AppException as exc:
+        print(f"[LOGIN FAILED] {exc.message}")
+
+
+def _handle_signup(db) -> None:
+    name = prompt_input("Full Name: ")
+    email = prompt_input("Email: ")
+    pw = prompt_input("Password (min 6 chars): ")
+    phone = prompt_input("Phone (10 digits, e.g. 9876543210 or +919876543210): ")
+    age_raw = prompt_input("Age: ")
+    try:
+        age = int(age_raw)
+        res = AuthService(db).register(
+            RegisterRequest(name=name, email=email, password=pw, phone=phone, age=age)
+        )
+        print("Registered:", res)
+    except ValidationError as exc:
+        print_validation_errors("SIGN UP FAILED", exc)
+    except ValueError:
+        print("[SIGN UP FAILED] Age must be a valid number.")
+    except AppException as exc:
+        print(f"[SIGN UP FAILED] {exc.message}")
+
+
 def main() -> None:
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
@@ -258,45 +305,9 @@ def main() -> None:
             print("3. Exit")
             choice = prompt_input("Enter choice: ")
             if choice == "1":
-                email = prompt_input("Email: ")
-                pw = prompt_input("Password: ")
-                try:
-                    auth = AuthService(db).login(LoginRequest(email=email, password=pw))
-                    from app.repositories.clinic_repositories import UserRepository
-
-                    user = UserRepository(db).get_by_id(auth["userId"])
-                    if user is None:
-                        continue
-                    if user.role == "ADMIN":
-                        run_admin_menu(db, user)
-                    elif user.role == "DOCTOR":
-                        run_doctor_menu(db, user)
-                    elif user.role == "RECEPTIONIST":
-                        run_receptionist_menu(db, user)
-                    else:
-                        run_patient_menu(db, user)
-                except ValidationError as exc:
-                    print_validation_errors("LOGIN FAILED", exc)
-                except AppException as exc:
-                    print(f"[LOGIN FAILED] {exc.message}")
+                _handle_login(db)
             elif choice == "2":
-                name = prompt_input("Full Name: ")
-                email = prompt_input("Email: ")
-                pw = prompt_input("Password (min 6 chars): ")
-                phone = prompt_input("Phone (10 digits, e.g. 9876543210 or +919876543210): ")
-                age_raw = prompt_input("Age: ")
-                try:
-                    age = int(age_raw)
-                    res = AuthService(db).register(
-                        RegisterRequest(name=name, email=email, password=pw, phone=phone, age=age)
-                    )
-                    print("Registered:", res)
-                except ValidationError as exc:
-                    print_validation_errors("SIGN UP FAILED", exc)
-                except ValueError:
-                    print("[SIGN UP FAILED] Age must be a valid number.")
-                except AppException as exc:
-                    print(f"[SIGN UP FAILED] {exc.message}")
+                _handle_signup(db)
             elif choice == "3":
                 print("Goodbye!")
                 sys.exit(0)

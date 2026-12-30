@@ -9,6 +9,7 @@ from app.models.domain_models import User
 from app.repositories.clinic_repositories import DoctorRepository, PatientRepository, UserRepository
 from app.schemas.api_schemas import LoginRequest, RegisterRequest, TokenResponse, UserProfileUpdate
 from app.services.auth_service import AuthService
+from app.utils.constants import ADMIN_ONLY_LIST
 from app.utils.exceptions import BadRequestError, NotFoundError
 
 router = APIRouter(prefix="/api/auth", tags=["Authentication"])
@@ -64,7 +65,7 @@ def update_my_profile(
 @router.get("/users")
 def list_users_by_role(
     role: str = Query(default="RECEPTIONIST"),
-    _admin: User = Depends(require_roles(["ADMIN"])),
+    _admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
     db: Session = Depends(get_db),
 ):
     rows = UserRepository(db).list_by_role(role)
@@ -89,7 +90,7 @@ def list_users_by_role(
 @router.delete("/users/{user_id}")
 def deactivate_user(
     user_id: str,
-    admin: User = Depends(require_roles(["ADMIN"])),
+    admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
     db: Session = Depends(get_db),
 ):
     if user_id == admin.id:

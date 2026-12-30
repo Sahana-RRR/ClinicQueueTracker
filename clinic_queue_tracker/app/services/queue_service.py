@@ -31,7 +31,24 @@ from app.schemas.api_schemas import (
     WalkInRequest,
 )
 from app.services.audit_service import AuditLogService
+from app.services.clinic_helpers import (
+    authorize_patient_record_access,
+    remove_waiting_queue_entry,
+    resolve_emergency_confirmer,
+    snapshot_queue_positions,
+    validate_open_follow_up,
+)
 from app.services.waiting_time_service import WaitingTimeService
+from app.utils.constants import (
+    ACTIVE_QUEUE_STATUSES,
+    DOCTOR_ADMIN_ROLES,
+    MAX_SAME_DAY_REJOINS,
+    PRIORITY_EMERGENCY,
+    PRIORITY_NORMAL,
+    PRIORITY_WALK_IN,
+    REASSIGNABLE_APPOINTMENT_STATUSES,
+    STAFF_ROLES,
+)
 from app.utils.custom_algorithms import CustomPriorityQueue
 from app.utils.exceptions import BadRequestError, ConflictError, ForbiddenError, NotFoundError
 from app.utils.time_utils import clinic_now_naive
@@ -54,16 +71,20 @@ class QueueManagementService:
         self.wait_service = WaitingTimeService(db, notifier)
         self.audit = AuditLogService(db)
 
-    def _snapshot_positions(self, entries: list[QueueEntry]) -> dict[str, int]:
-        positions: dict[str, int] = {}
-        idx = 0
-        while idx < len(entries):
-            positions[entries[idx].id] = entries[idx].queue_position
-            idx = idx + 1
-        return positions
-
     def _now_naive(self) -> datetime:
         return clinic_now_naive()
+
+    def _require_staff(self, actor: User, message: str) -> None:
+        if actor.role not in STAFF_ROLES:
+            raise ForbiddenError(message, "FORBIDDEN")
+
+    def _get_waiting_entry_or_raise(self, queue_entry_id: str, error_message: str) -> QueueEntry:
+        entry = self.queue_repo.get_by_id(queue_entry_id)
+        if entry is None:
+            raise NotFoundError("Queue entry not found", "QUEUE_ENTRY_NOT_FOUND")
+        if entry.queue_status != "WAITING":
+            raise ConflictError(error_message, "INVALID_QUEUE_STATE")
+        return entry
 
     def _enqueue_with_custom_priority(
         self,
@@ -75,11 +96,10 @@ class QueueManagementService:
         existing_waiting = self.queue_repo.get_waiting_for_doctor(
             appointment.branch_id, appointment.doctor_id
         )
-        prev_positions = self._snapshot_positions(existing_waiting)
+        prev_positions = snapshot_queue_positions(existing_waiting)
         pq = CustomPriorityQueue()
         pq.load_ordered_entries(existing_waiting)
 
-        rank = PRIORITY_RANKS[priority_level]
         new_entry = QueueEntry(
             appointment_id=appointment.id,
             patient_id=appointment.patient_id,
@@ -87,7 +107,7 @@ class QueueManagementService:
             branch_id=appointment.branch_id,
             queue_position=1,
             priority_level=priority_level,
-            priority_rank=rank,
+            priority_rank=PRIORITY_RANKS[priority_level],
             expected_duration_mins=appointment.expected_duration_mins,
             arrival_time=arrival_time,
             estimated_wait_mins=0,
@@ -105,51 +125,29 @@ class QueueManagementService:
         return new_entry
 
     def add_checked_in_appointment(
-        self, appointment: Appointment, arrival_time: datetime, priority_level: str = "NORMAL"
+        self, appointment: Appointment, arrival_time: datetime, priority_level: str = PRIORITY_NORMAL
     ) -> QueueEntry:
         existing = self.queue_repo.get_by_appointment(appointment.id)
-        if existing is not None and existing.queue_status in ("WAITING", "IN_CONSULTATION"):
+        if existing is not None and existing.queue_status in ACTIVE_QUEUE_STATUSES:
             raise ConflictError("Patient is already in the active queue", "DUPLICATE_CHECK_IN")
         return self._enqueue_with_custom_priority(appointment, priority_level, arrival_time)
 
     def register_walk_in(self, req: WalkInRequest, actor: User) -> dict:
-        if actor.role not in ("RECEPTIONIST", "ADMIN", "DOCTOR"):
-            raise ForbiddenError("Only clinic staff can register walk-ins", "FORBIDDEN")
-        if self.patient_repo.get_by_id(req.patient_id) is None:
-            raise NotFoundError("Patient not found", "PATIENT_NOT_FOUND")
-        doc = self.doc_repo.get_by_id(req.doctor_id)
-        if doc is None or not doc.is_active:
-            raise NotFoundError("Doctor not found or inactive", "DOCTOR_NOT_FOUND")
-        if doc.availability_status == "UNAVAILABLE":
-            raise ConflictError("Doctor is currently unavailable", "DOCTOR_UNAVAILABLE")
-        if self.branch_repo.get_by_id(req.branch_id) is None:
-            raise NotFoundError("Branch not found", "BRANCH_NOT_FOUND")
-
+        self._require_staff(actor, "Only clinic staff can register walk-ins")
+        doc = self._validate_walk_in_entities(req)
         now = self._now_naive()
         today_str = now.strftime("%Y-%m-%d")
+
         linked_fu = None
         is_outside_window = False
         if req.follow_up_id is not None:
-            linked_fu = self.fu_repo.get_by_id(req.follow_up_id)
-            if linked_fu is None:
-                raise NotFoundError("Follow-up recommendation not found", "FOLLOW_UP_NOT_FOUND")
-            if linked_fu.patient_id != req.patient_id:
-                raise ConflictError("Follow-up recommendation belongs to a different patient", "FOLLOW_UP_MISMATCH")
-            if linked_fu.status == "BOOKED":
-                raise ConflictError(
-                    "This follow-up recommendation is already booked",
-                    "FOLLOW_UP_ALREADY_BOOKED",
-                )
-            if linked_fu.status in ("COMPLETED", "NOT_REQUIRED", "CANCELLED"):
-                raise ConflictError(
-                    f"Cannot register walk-in for follow-up in {linked_fu.status} status",
-                    "FOLLOW_UP_CLOSED",
-                )
-            if today_str > linked_fu.valid_until_date:
-                raise BadRequestError(
-                    f"Follow-up recommendation expired on {linked_fu.valid_until_date}",
-                    "FOLLOW_UP_EXPIRED",
-                )
+            linked_fu = validate_open_follow_up(
+                self.fu_repo,
+                req.follow_up_id,
+                today_str,
+                patient_id=req.patient_id,
+                action_label="register walk-in for",
+            )
             is_outside_window = today_str > linked_fu.recommended_date
 
         code = "WLK-" + now.strftime("%Y%m%d%H%M%S") + "-" + str(uuid.uuid4())[:4]
@@ -170,7 +168,8 @@ class QueueManagementService:
         if linked_fu is not None:
             linked_fu.status = "BOOKED"
             linked_fu.booked_appointment_id = appt.id
-        entry = self._enqueue_with_custom_priority(appt, "WALK_IN", now)
+
+        entry = self._enqueue_with_custom_priority(appt, PRIORITY_WALK_IN, now)
         self.audit.record(actor.id, "WALK_IN_REGISTERED", "QUEUE", entry.id, new_value=appt.id)
         self.notifier.send(
             NotificationPayload(
@@ -189,128 +188,33 @@ class QueueManagementService:
             "estimatedWaitMins": entry.estimated_wait_mins,
         }
 
-    def register_emergency(self, req: EmergencyQueueRequest, actor: User) -> dict:
-        if actor.role not in ("RECEPTIONIST", "DOCTOR", "ADMIN"):
-            raise ForbiddenError("Patients cannot self-assign emergency priority", "EMERGENCY_FORBIDDEN")
-
-        confirmed_by = actor.id
-        if actor.role == "RECEPTIONIST":
-            if req.confirmed_by_staff_id is None:
-                raise ForbiddenError(
-                    "Receptionist emergency insertion requires clinical staff confirmation (confirmed_by_staff_id)",
-                    "CLINICAL_CONFIRMATION_REQUIRED",
-                )
-            staff = self.user_repo.get_by_id(req.confirmed_by_staff_id)
-            if staff is None or not staff.is_active or staff.role not in ("DOCTOR", "ADMIN"):
-                raise ForbiddenError("Invalid clinical confirmation staff ID", "INVALID_CLINICAL_CONFIRMER")
-            confirmed_by = staff.id
-
+    def _validate_walk_in_entities(self, req: WalkInRequest) -> Doctor:
         if self.patient_repo.get_by_id(req.patient_id) is None:
             raise NotFoundError("Patient not found", "PATIENT_NOT_FOUND")
+        doc = self.doc_repo.get_by_id(req.doctor_id)
+        if doc is None or not doc.is_active:
+            raise NotFoundError("Doctor not found or inactive", "DOCTOR_NOT_FOUND")
+        if doc.availability_status == "UNAVAILABLE":
+            raise ConflictError("Doctor is currently unavailable", "DOCTOR_UNAVAILABLE")
         if self.branch_repo.get_by_id(req.branch_id) is None:
             raise NotFoundError("Branch not found", "BRANCH_NOT_FOUND")
+        return doc
 
-        doc = self.doc_repo.get_by_id(req.doctor_id)
-        if doc is None or not doc.is_active or doc.availability_status == "UNAVAILABLE":
-            raise ConflictError(
-                "Target doctor unavailable for emergency; escalate to clinic admin / alternate specialist immediately",
-                "NO_DOCTOR_AVAILABLE_ESCALATE",
-            )
+    def register_emergency(self, req: EmergencyQueueRequest, actor: User) -> dict:
+        if actor.role not in STAFF_ROLES:
+            raise ForbiddenError("Patients cannot self-assign emergency priority", "EMERGENCY_FORBIDDEN")
 
+        confirmed_by = resolve_emergency_confirmer(self.user_repo, actor, req.confirmed_by_staff_id)
+        doc = self._validate_emergency_entities(req)
         now = self._now_naive()
-        # Scenario: Emergency patient arrives at wrong branch while holding another active branch booking
-        active_today = self.appt_repo.get_active_for_patient_on_date(req.patient_id, now.strftime("%Y-%m-%d"))
-        a_idx = 0
-        while a_idx < len(active_today):
-            other_appt = active_today[a_idx]
-            if other_appt.branch_id != req.branch_id and other_appt.status in (
-                "SCHEDULED",
-                "CHECKED_IN",
-                "WAITING",
-            ):
-                prev_status = other_appt.status
-                other_appt.status = "CANCELLED"
-                other_q = self.queue_repo.get_by_appointment(other_appt.id)
-                if other_q is not None and other_q.queue_status == "WAITING":
-                    other_waiting = self.queue_repo.get_waiting_for_doctor(
-                        other_appt.branch_id, other_appt.doctor_id
-                    )
-                    other_prev_pos = self._snapshot_positions(other_waiting)
-                    other_q.queue_status = "REMOVED"
-                    other_q.queue_position = 0
-                    self.wait_service.recalculate_doctor_queue(
-                        other_appt.branch_id,
-                        other_appt.doctor_id,
-                        previous_positions=other_prev_pos,
-                    )
-                other_doc = self.doc_repo.get_by_id(other_appt.doctor_id)
-                if other_doc is not None:
-                    self.notifier.send(
-                        NotificationPayload(
-                            notification_type="AUTO_CANCELLED_ON_EMERGENCY",
-                            user_id=other_doc.user_id,
-                            message=(
-                                f"Appointment {other_appt.appointment_code} was auto-cancelled because "
-                                "the patient was admitted as an emergency at another branch."
-                            ),
-                            is_essential=True,
-                        )
-                    )
-                self.notifier.send(
-                    NotificationPayload(
-                        notification_type="AUTO_CANCELLED_ON_EMERGENCY",
-                        patient_id=req.patient_id,
-                        message=(
-                            f"Your pending appointment {other_appt.appointment_code} at another branch "
-                            "was auto-cancelled due to your emergency check-in."
-                        ),
-                        is_essential=True,
-                    )
-                )
-                self.audit.record(
-                    actor.id,
-                    "AUTO_CANCELLED_ON_WRONG_BRANCH_EMERGENCY",
-                    "APPOINTMENT",
-                    other_appt.id,
-                    previous_value=prev_status,
-                    new_value="CANCELLED",
-                    reason="Emergency registered at alternate branch",
-                )
-            a_idx = a_idx + 1
+
+        # Emergency patient arriving at wrong branch auto-cancels conflicting bookings elsewhere
+        self._release_conflicting_branch_appointments(req.patient_id, req.branch_id, now, actor.id)
 
         if req.existing_appointment_id is not None:
-            existing_entry = self.queue_repo.get_by_appointment(req.existing_appointment_id)
-            if existing_entry is not None and existing_entry.queue_status == "WAITING":
-                waiting = self.queue_repo.get_waiting_for_doctor(existing_entry.branch_id, existing_entry.doctor_id)
-                prev_positions = self._snapshot_positions(waiting)
-                existing_entry.priority_level = req.priority_level
-                existing_entry.priority_rank = PRIORITY_RANKS[req.priority_level]
-                existing_entry.priority_confirmed_by = confirmed_by
-                pq = CustomPriorityQueue()
-                pq.load_entries(waiting)
-                self.wait_service.recalculate_doctor_queue(
-                    existing_entry.branch_id,
-                    existing_entry.doctor_id,
-                    previous_positions=prev_positions,
-                )
-                self.audit.record(
-                    actor.id,
-                    "QUEUE_ESCALATED_TO_EMERGENCY",
-                    "QUEUE",
-                    existing_entry.id,
-                    new_value=req.priority_level,
-                    reason=req.reason,
-                )
-                self.db.commit()
-                return {
-                    "queueEntryId": existing_entry.id,
-                    "doctorId": existing_entry.doctor_id,
-                    "branchId": existing_entry.branch_id,
-                    "queuePosition": existing_entry.queue_position,
-                    "priorityLevel": existing_entry.priority_level,
-                    "estimatedWaitMins": existing_entry.estimated_wait_mins,
-                    "activeConsultationPreempted": False,
-                }
+            escalated = self._try_escalate_existing_entry(req, confirmed_by, actor.id)
+            if escalated is not None:
+                return escalated
 
         code = "EMG-" + now.strftime("%Y%m%d%H%M%S") + "-" + str(uuid.uuid4())[:4]
         appt = Appointment(
@@ -325,28 +229,9 @@ class QueueManagementService:
             booking_type="EMERGENCY",
         )
         self.appt_repo.create(appt)
-        # Note: Active IN_CONSULTATION record is NEVER interrupted; emergency enters queue_position=1 of WAITING
+        # Active IN_CONSULTATION record is NEVER interrupted; emergency enters front of WAITING
         entry = self._enqueue_with_custom_priority(appt, req.priority_level, now, confirmed_by=confirmed_by)
-
-        waiting_after = self.queue_repo.get_waiting_for_doctor(req.branch_id, req.doctor_id)
-        notified_count = 0
-        w_idx = 0
-        while w_idx < len(waiting_after):
-            w_entry = waiting_after[w_idx]
-            if w_entry.id != entry.id:
-                self.notifier.send(
-                    NotificationPayload(
-                        notification_type="EMERGENCY_QUEUE_ALERT",
-                        patient_id=w_entry.patient_id,
-                        message=(
-                            f"An emergency case was inserted ahead. Your updated queue position is "
-                            f"#{w_entry.queue_position} (Est wait: {w_entry.estimated_wait_mins} mins)."
-                        ),
-                        is_essential=True,
-                    )
-                )
-                notified_count = notified_count + 1
-            w_idx = w_idx + 1
+        notified_count = self._notify_waiting_after_emergency(req.branch_id, req.doctor_id, entry.id)
 
         self.audit.record(
             actor.id,
@@ -369,29 +254,155 @@ class QueueManagementService:
             "activeConsultationPreempted": False,
         }
 
+    def _validate_emergency_entities(self, req: EmergencyQueueRequest) -> Doctor:
+        if self.patient_repo.get_by_id(req.patient_id) is None:
+            raise NotFoundError("Patient not found", "PATIENT_NOT_FOUND")
+        if self.branch_repo.get_by_id(req.branch_id) is None:
+            raise NotFoundError("Branch not found", "BRANCH_NOT_FOUND")
+        doc = self.doc_repo.get_by_id(req.doctor_id)
+        if doc is None or not doc.is_active or doc.availability_status == "UNAVAILABLE":
+            raise ConflictError(
+                "Target doctor unavailable for emergency; escalate to clinic admin / alternate specialist immediately",
+                "NO_DOCTOR_AVAILABLE_ESCALATE",
+            )
+        return doc
+
+    def _release_conflicting_branch_appointments(
+        self, patient_id: str, emergency_branch_id: str, now: datetime, actor_id: str
+    ) -> None:
+        active_today = self.appt_repo.get_active_for_patient_on_date(patient_id, now.strftime("%Y-%m-%d"))
+        idx = 0
+        while idx < len(active_today):
+            other_appt = active_today[idx]
+            if (
+                other_appt.branch_id != emergency_branch_id
+                and other_appt.status in REASSIGNABLE_APPOINTMENT_STATUSES
+            ):
+                self._auto_cancel_for_wrong_branch_emergency(other_appt, patient_id, actor_id)
+            idx = idx + 1
+
+    def _auto_cancel_for_wrong_branch_emergency(
+        self, other_appt: Appointment, patient_id: str, actor_id: str
+    ) -> None:
+        prev_status = other_appt.status
+        other_appt.status = "CANCELLED"
+        other_waiting = self.queue_repo.get_waiting_for_doctor(other_appt.branch_id, other_appt.doctor_id)
+        other_prev_pos = snapshot_queue_positions(other_waiting)
+        if remove_waiting_queue_entry(self.queue_repo, other_appt.id):
+            self.wait_service.recalculate_doctor_queue(
+                other_appt.branch_id, other_appt.doctor_id, previous_positions=other_prev_pos
+            )
+
+        other_doc = self.doc_repo.get_by_id(other_appt.doctor_id)
+        if other_doc is not None:
+            self.notifier.send(
+                NotificationPayload(
+                    notification_type="AUTO_CANCELLED_ON_EMERGENCY",
+                    user_id=other_doc.user_id,
+                    message=(
+                        f"Appointment {other_appt.appointment_code} was auto-cancelled because "
+                        "the patient was admitted as an emergency at another branch."
+                    ),
+                    is_essential=True,
+                )
+            )
+        self.notifier.send(
+            NotificationPayload(
+                notification_type="AUTO_CANCELLED_ON_EMERGENCY",
+                patient_id=patient_id,
+                message=(
+                    f"Your pending appointment {other_appt.appointment_code} at another branch "
+                    "was auto-cancelled due to your emergency check-in."
+                ),
+                is_essential=True,
+            )
+        )
+        self.audit.record(
+            actor_id,
+            "AUTO_CANCELLED_ON_WRONG_BRANCH_EMERGENCY",
+            "APPOINTMENT",
+            other_appt.id,
+            previous_value=prev_status,
+            new_value="CANCELLED",
+            reason="Emergency registered at alternate branch",
+        )
+
+    def _try_escalate_existing_entry(
+        self, req: EmergencyQueueRequest, confirmed_by: str, actor_id: str
+    ) -> dict | None:
+        existing_entry = self.queue_repo.get_by_appointment(req.existing_appointment_id)
+        if existing_entry is None or existing_entry.queue_status != "WAITING":
+            return None
+
+        waiting = self.queue_repo.get_waiting_for_doctor(existing_entry.branch_id, existing_entry.doctor_id)
+        prev_positions = snapshot_queue_positions(waiting)
+        existing_entry.priority_level = req.priority_level
+        existing_entry.priority_rank = PRIORITY_RANKS[req.priority_level]
+        existing_entry.priority_confirmed_by = confirmed_by
+        pq = CustomPriorityQueue()
+        pq.load_entries(waiting)
+        self.wait_service.recalculate_doctor_queue(
+            existing_entry.branch_id, existing_entry.doctor_id, previous_positions=prev_positions
+        )
+        self.audit.record(
+            actor_id,
+            "QUEUE_ESCALATED_TO_EMERGENCY",
+            "QUEUE",
+            existing_entry.id,
+            new_value=req.priority_level,
+            reason=req.reason,
+        )
+        self.db.commit()
+        return {
+            "queueEntryId": existing_entry.id,
+            "doctorId": existing_entry.doctor_id,
+            "branchId": existing_entry.branch_id,
+            "queuePosition": existing_entry.queue_position,
+            "priorityLevel": existing_entry.priority_level,
+            "estimatedWaitMins": existing_entry.estimated_wait_mins,
+            "activeConsultationPreempted": False,
+        }
+
+    def _notify_waiting_after_emergency(
+        self, branch_id: str, doctor_id: str, emergency_entry_id: str
+    ) -> int:
+        waiting_after = self.queue_repo.get_waiting_for_doctor(branch_id, doctor_id)
+        notified_count = 0
+        idx = 0
+        while idx < len(waiting_after):
+            w_entry = waiting_after[idx]
+            if w_entry.id != emergency_entry_id:
+                self.notifier.send(
+                    NotificationPayload(
+                        notification_type="EMERGENCY_QUEUE_ALERT",
+                        patient_id=w_entry.patient_id,
+                        message=(
+                            f"An emergency case was inserted ahead. Your updated queue position is "
+                            f"#{w_entry.queue_position} (Est wait: {w_entry.estimated_wait_mins} mins)."
+                        ),
+                        is_essential=True,
+                    )
+                )
+                notified_count = notified_count + 1
+            idx = idx + 1
+        return notified_count
+
     def update_priority(self, queue_entry_id: str, req: PriorityUpdateRequest, actor: User) -> QueueEntry:
-        if actor.role not in ("DOCTOR", "ADMIN", "RECEPTIONIST"):
-            raise ForbiddenError("Unauthorized to change queue priority", "FORBIDDEN")
+        self._require_staff(actor, "Unauthorized to change queue priority")
         confirmed_by: str | None = None
-        if req.priority_level == "EMERGENCY":
-            if actor.role == "RECEPTIONIST":
-                if req.confirmed_by_staff_id is None:
-                    raise ForbiddenError("Clinical confirmation required for EMERGENCY", "CLINICAL_CONFIRMATION_REQUIRED")
-                staff = self.user_repo.get_by_id(req.confirmed_by_staff_id)
-                if staff is None or not staff.is_active or staff.role not in ("DOCTOR", "ADMIN"):
-                    raise ForbiddenError("Invalid clinical confirmation staff ID", "INVALID_CLINICAL_CONFIRMER")
-                confirmed_by = staff.id
-            else:
-                confirmed_by = actor.id
+        if req.priority_level == PRIORITY_EMERGENCY:
+            confirmed_by = resolve_emergency_confirmer(
+                self.user_repo,
+                actor,
+                req.confirmed_by_staff_id,
+                missing_message="Clinical confirmation required for EMERGENCY",
+            )
 
-        entry = self.queue_repo.get_by_id(queue_entry_id)
-        if entry is None:
-            raise NotFoundError("Queue entry not found", "QUEUE_ENTRY_NOT_FOUND")
-        if entry.queue_status != "WAITING":
-            raise ConflictError("Can only change priority of WAITING queue entries", "INVALID_QUEUE_STATE")
-
+        entry = self._get_waiting_entry_or_raise(
+            queue_entry_id, "Can only change priority of WAITING queue entries"
+        )
         waiting = self.queue_repo.get_waiting_for_doctor(entry.branch_id, entry.doctor_id)
-        prev_positions = self._snapshot_positions(waiting)
+        prev_positions = snapshot_queue_positions(waiting)
         prev = entry.priority_level
         entry.priority_level = req.priority_level
         entry.priority_rank = PRIORITY_RANKS[req.priority_level]
@@ -401,11 +412,8 @@ class QueueManagementService:
         pq = CustomPriorityQueue()
         pq.load_entries(waiting)
         self.wait_service.recalculate_doctor_queue(
-            entry.branch_id,
-            entry.doctor_id,
-            previous_positions=prev_positions,
+            entry.branch_id, entry.doctor_id, previous_positions=prev_positions
         )
-
         self.audit.record(
             actor.id,
             "QUEUE_PRIORITY_CHANGED",
@@ -420,31 +428,24 @@ class QueueManagementService:
         return entry
 
     def manual_reorder(self, queue_entry_id: str, req: ManualReorderRequest, actor: User) -> list[dict]:
-        if actor.role not in ("DOCTOR", "ADMIN"):
+        if actor.role not in DOCTOR_ADMIN_ROLES:
             raise ForbiddenError("Only DOCTOR or ADMIN can manually reorder the queue", "FORBIDDEN")
 
-        entry = self.queue_repo.get_by_id(queue_entry_id)
-        if entry is None:
-            raise NotFoundError("Queue entry not found", "QUEUE_ENTRY_NOT_FOUND")
+        entry = self._get_waiting_entry_or_raise(queue_entry_id, "Only WAITING entries can be reordered")
         if actor.role == "DOCTOR":
             doc = self.doc_repo.get_by_id(entry.doctor_id)
             if doc is None or doc.user_id != actor.id:
                 raise ForbiddenError("Doctors can only reorder their own queue", "CROSS_DOCTOR_DENIED")
-        if entry.queue_status != "WAITING":
-            raise ConflictError("Only WAITING entries can be reordered", "INVALID_QUEUE_STATE")
 
         prev_pos = entry.queue_position
         waiting = self.queue_repo.get_waiting_for_doctor(entry.branch_id, entry.doctor_id)
-        prev_positions = self._snapshot_positions(waiting)
+        prev_positions = snapshot_queue_positions(waiting)
         pq = CustomPriorityQueue()
         pq.load_ordered_entries(waiting)
         pq.move_to_position(entry.id, req.new_position)
         self.wait_service.recalculate_doctor_queue(
-            entry.branch_id,
-            entry.doctor_id,
-            previous_positions=prev_positions,
+            entry.branch_id, entry.doctor_id, previous_positions=prev_positions
         )
-
         self.audit.record(
             actor.id,
             "QUEUE_MANUALLY_REORDERED",
@@ -461,15 +462,14 @@ class QueueManagementService:
         entry = self.queue_repo.get_by_id(queue_entry_id)
         if entry is None:
             raise NotFoundError("Queue entry not found", "QUEUE_ENTRY_NOT_FOUND")
-        if actor.role == "PATIENT":
-            own = self.patient_repo.get_by_user_id(actor.id)
-            if own is None or own.id != entry.patient_id:
-                raise ForbiddenError("Patients can only leave their own queue entry", "FORBIDDEN")
+        authorize_patient_record_access(
+            self.patient_repo, actor, entry.patient_id, "Patients can only leave their own queue entry"
+        )
         if entry.queue_status != "WAITING":
             raise ConflictError("Only WAITING entries can leave the queue", "INVALID_QUEUE_STATE")
 
         waiting_before = self.queue_repo.get_waiting_for_doctor(entry.branch_id, entry.doctor_id)
-        prev_positions = self._snapshot_positions(waiting_before)
+        prev_positions = snapshot_queue_positions(waiting_before)
         entry.queue_status = "LEFT_QUEUE"
         entry.queue_position = 0
         appt = self.appt_repo.get_by_id(entry.appointment_id)
@@ -480,11 +480,8 @@ class QueueManagementService:
         pq = CustomPriorityQueue()
         pq.load_ordered_entries(waiting)
         self.wait_service.recalculate_doctor_queue(
-            entry.branch_id,
-            entry.doctor_id,
-            previous_positions=prev_positions,
+            entry.branch_id, entry.doctor_id, previous_positions=prev_positions
         )
-
         self.audit.record(
             actor.id,
             "PATIENT_LEFT_QUEUE",
@@ -498,23 +495,14 @@ class QueueManagementService:
         return {"queueEntryId": entry.id, "status": "LEFT_WITHOUT_CONSULTATION"}
 
     def rejoin_queue(self, queue_entry_id: str, actor: User) -> dict:
-        if actor.role not in ("RECEPTIONIST", "ADMIN", "DOCTOR"):
-            raise ForbiddenError("Only clinic staff can process queue re-entry", "FORBIDDEN")
-
-        entry = self.queue_repo.get_by_id(queue_entry_id)
-        if entry is None:
-            raise NotFoundError("Queue entry not found", "QUEUE_ENTRY_NOT_FOUND")
-        if entry.queue_status != "LEFT_QUEUE":
-            raise ConflictError("Patient is not in LEFT_QUEUE state", "INVALID_REJOIN_STATE")
-        if entry.rejoin_count >= 1:
-            raise ConflictError("Patient has already rejoined once today", "MAX_REJOIN_EXCEEDED")
-
+        self._require_staff(actor, "Only clinic staff can process queue re-entry")
+        entry = self._validate_rejoin_candidate(queue_entry_id)
         now = self._now_naive()
         if entry.arrival_time.date() != now.date():
             raise ConflictError("Queue rejoin is only allowed on the same day", "REJOIN_WINDOW_EXPIRED")
 
         waiting_before = self.queue_repo.get_waiting_for_doctor(entry.branch_id, entry.doctor_id)
-        prev_positions = self._snapshot_positions(waiting_before)
+        prev_positions = snapshot_queue_positions(waiting_before)
         entry.queue_status = "WAITING"
         entry.arrival_time = now
         entry.rejoin_count = entry.rejoin_count + 1
@@ -522,29 +510,12 @@ class QueueManagementService:
         if appt is not None:
             appt.status = "WAITING"
 
-        waiting = self.queue_repo.get_waiting_for_doctor(entry.branch_id, entry.doctor_id)
-        others: list[QueueEntry] = []
-        o_idx = 0
-        while o_idx < len(waiting):
-            if waiting[o_idx].id != entry.id:
-                others.append(waiting[o_idx])
-            o_idx = o_idx + 1
-        pq = CustomPriorityQueue()
-        pq.load_ordered_entries(others)
-        pq.insert_preserving_order(entry)
+        self._reinsert_entry_preserving_order(entry)
         self.wait_service.recalculate_doctor_queue(
-            entry.branch_id,
-            entry.doctor_id,
-            previous_positions=prev_positions,
+            entry.branch_id, entry.doctor_id, previous_positions=prev_positions
         )
-
         self.audit.record(
-            actor.id,
-            "PATIENT_REJOINED_QUEUE",
-            "QUEUE",
-            entry.id,
-            previous_value="LEFT_QUEUE",
-            new_value="WAITING",
+            actor.id, "PATIENT_REJOINED_QUEUE", "QUEUE", entry.id, previous_value="LEFT_QUEUE", new_value="WAITING"
         )
         self.db.commit()
         return {
@@ -553,6 +524,28 @@ class QueueManagementService:
             "estimatedWaitMins": entry.estimated_wait_mins,
             "rejoinCount": entry.rejoin_count,
         }
+
+    def _validate_rejoin_candidate(self, queue_entry_id: str) -> QueueEntry:
+        entry = self.queue_repo.get_by_id(queue_entry_id)
+        if entry is None:
+            raise NotFoundError("Queue entry not found", "QUEUE_ENTRY_NOT_FOUND")
+        if entry.queue_status != "LEFT_QUEUE":
+            raise ConflictError("Patient is not in LEFT_QUEUE state", "INVALID_REJOIN_STATE")
+        if entry.rejoin_count >= MAX_SAME_DAY_REJOINS:
+            raise ConflictError("Patient has already rejoined once today", "MAX_REJOIN_EXCEEDED")
+        return entry
+
+    def _reinsert_entry_preserving_order(self, entry: QueueEntry) -> None:
+        waiting = self.queue_repo.get_waiting_for_doctor(entry.branch_id, entry.doctor_id)
+        others: list[QueueEntry] = []
+        idx = 0
+        while idx < len(waiting):
+            if waiting[idx].id != entry.id:
+                others.append(waiting[idx])
+            idx = idx + 1
+        pq = CustomPriorityQueue()
+        pq.load_ordered_entries(others)
+        pq.insert_preserving_order(entry)
 
     def get_doctor_queue(self, branch_id: str, doctor_id: str) -> list[dict]:
         active = self.queue_repo.get_active_for_doctor(branch_id, doctor_id)
@@ -581,9 +574,7 @@ class QueueManagementService:
         entry = self.queue_repo.get_by_appointment(appointment_id)
         if entry is None:
             raise NotFoundError("Patient is not queued for this appointment", "QUEUE_ENTRY_NOT_FOUND")
-        patients_ahead = 0
-        if entry.queue_status == "WAITING" and entry.queue_position > 1:
-            patients_ahead = entry.queue_position - 1
+        patients_ahead = entry.queue_position - 1 if entry.queue_status == "WAITING" and entry.queue_position > 1 else 0
         return {
             "appointmentId": appointment_id,
             "queueEntryId": entry.id,
@@ -597,9 +588,7 @@ class QueueManagementService:
     def record_transit_delay(
         self, doctor_id: str, req: TransitDelayRequest, actor: User
     ) -> dict:
-        if actor.role not in ("DOCTOR", "RECEPTIONIST", "ADMIN"):
-            raise ForbiddenError("Unauthorized to record cross-branch transit delay", "FORBIDDEN")
-
+        self._require_staff(actor, "Unauthorized to record cross-branch transit delay")
         doc = self.doc_repo.get_by_id(doctor_id)
         if doc is None or not doc.is_active:
             raise NotFoundError("Doctor not found or inactive", "DOCTOR_NOT_FOUND")
@@ -613,9 +602,37 @@ class QueueManagementService:
         if from_branch is None or to_branch is None:
             raise NotFoundError("Branch not found", "BRANCH_NOT_FOUND")
 
-        waiting_target = self.queue_repo.get_waiting_for_doctor(req.to_branch_id, doctor_id)
+        updated = self._apply_transit_delay_to_waiting(
+            doc, from_branch.branch_name, to_branch.branch_name, req
+        )
+        self.audit.record(
+            actor.id,
+            "DOCTOR_TRANSIT_DELAY_RECORDED",
+            "DOCTOR",
+            doctor_id,
+            new_value={
+                "fromBranchId": req.from_branch_id,
+                "toBranchId": req.to_branch_id,
+                "delayMins": req.delay_mins,
+                "notifiedPatientsCount": len(updated),
+            },
+            reason=req.reason,
+        )
+        self.db.commit()
+        return {
+            "doctorId": doctor_id,
+            "fromBranchId": req.from_branch_id,
+            "toBranchId": req.to_branch_id,
+            "delayMins": req.delay_mins,
+            "notifiedPatientsCount": len(updated),
+            "updatedQueue": updated,
+        }
+
+    def _apply_transit_delay_to_waiting(
+        self, doc: Doctor, from_branch_name: str, to_branch_name: str, req: TransitDelayRequest
+    ) -> list[dict]:
+        waiting_target = self.queue_repo.get_waiting_for_doctor(req.to_branch_id, doc.id)
         updated: list[dict] = []
-        notified_count = 0
         idx = 0
         while idx < len(waiting_target):
             entry = waiting_target[idx]
@@ -628,13 +645,12 @@ class QueueManagementService:
                     patient_id=entry.patient_id,
                     message=(
                         f"{doc.full_name} is delayed by {req.delay_mins} mins in transit from "
-                        f"{from_branch.branch_name} to {to_branch.branch_name}. "
+                        f"{from_branch_name} to {to_branch_name}. "
                         f"Updated wait: {entry.estimated_wait_mins} mins (Position #{entry.queue_position})."
                     ),
                     is_essential=True,
                 )
             )
-            notified_count = notified_count + 1
             updated.append(
                 {
                     "queueEntryId": entry.id,
@@ -645,26 +661,4 @@ class QueueManagementService:
                 }
             )
             idx = idx + 1
-
-        self.audit.record(
-            actor.id,
-            "DOCTOR_TRANSIT_DELAY_RECORDED",
-            "DOCTOR",
-            doctor_id,
-            new_value={
-                "fromBranchId": req.from_branch_id,
-                "toBranchId": req.to_branch_id,
-                "delayMins": req.delay_mins,
-                "notifiedPatientsCount": notified_count,
-            },
-            reason=req.reason,
-        )
-        self.db.commit()
-        return {
-            "doctorId": doctor_id,
-            "fromBranchId": req.from_branch_id,
-            "toBranchId": req.to_branch_id,
-            "delayMins": req.delay_mins,
-            "notifiedPatientsCount": notified_count,
-            "updatedQueue": updated,
-        }
+        return updated

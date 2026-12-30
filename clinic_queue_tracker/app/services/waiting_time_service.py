@@ -9,6 +9,10 @@ from app.repositories.clinic_repositories import (
     ConsultationRepository,
     QueueRepository,
 )
+from app.utils.constants import (
+    DEFAULT_WAIT_NOTIFY_THRESHOLD_MINS,
+    MIN_ACTIVE_REMAINING_FLOOR_MINS,
+)
 from app.utils.custom_algorithms import (
     calculate_waiting_times_manual,
     clamp_positive_floor,
@@ -37,29 +41,11 @@ class WaitingTimeService:
     ) -> list[dict]:
         now = reference_time if reference_time is not None else clinic_now_naive()
         waiting = self.queue_repo.get_waiting_for_doctor(branch_id, doctor_id)
-
-        active_cons = self.cons_repo.get_active_for_doctor(doctor_id)
-        active_remaining = 0
-        if active_cons is not None and active_cons.branch_id == branch_id:
-            elapsed_seconds = (now - active_cons.started_at).total_seconds()
-            elapsed_mins = int(elapsed_seconds // 60)
-            if elapsed_mins < 0:
-                elapsed_mins = 0
-            projected_total = active_cons.expected_duration_mins + active_cons.delay_mins
-            if elapsed_mins > projected_total:
-                overrun = elapsed_mins - projected_total
-                active_cons.delay_mins = active_cons.delay_mins + overrun
-                active_cons.status = "DELAYED"
-                projected_total = active_cons.expected_duration_mins + active_cons.delay_mins
-            raw_remaining = projected_total - elapsed_mins
-            active_remaining = clamp_positive_floor(raw_remaining, 3)
-
-        deltas = calculate_waiting_times_manual(active_remaining, waiting, floor_mins=3)
-
-        threshold = notify_threshold_mins
-        if threshold is None:
-            cfg = self.branch_repo.get_settings(branch_id)
-            threshold = cfg.wait_notify_threshold_mins if cfg is not None else 5
+        active_remaining = self._compute_active_remaining_mins(branch_id, doctor_id, now)
+        deltas = calculate_waiting_times_manual(
+            active_remaining, waiting, floor_mins=MIN_ACTIVE_REMAINING_FLOOR_MINS
+        )
+        threshold = self._resolve_notify_threshold(branch_id, notify_threshold_mins)
 
         summary: list[dict] = []
         idx = 0
@@ -70,31 +56,8 @@ class WaitingTimeService:
                 if previous_positions is not None
                 else None
             )
-            position_changed = prev_pos is not None and prev_pos != entry.queue_position
-            last_notified = entry.last_notified_wait_mins
-            should_notify = False
-            if last_notified is None:
-                should_notify = position_changed
-                entry.last_notified_wait_mins = entry.estimated_wait_mins
-            else:
-                diff = custom_abs(entry.estimated_wait_mins - last_notified)
-                if diff >= threshold or position_changed:
-                    should_notify = True
-                    entry.last_notified_wait_mins = entry.estimated_wait_mins
-
-            if should_notify:
-                self.notifier.send(
-                    NotificationPayload(
-                        notification_type="WAIT_TIME_UPDATED",
-                        patient_id=entry.patient_id,
-                        message=(
-                            f"Your estimated waiting time updated to {entry.estimated_wait_mins} mins "
-                            f"(Queue position #{entry.queue_position})."
-                        ),
-                        is_essential=True,
-                    )
-                )
-
+            if self._should_notify_wait_change(entry, prev_pos, threshold):
+                self._notify_wait_update(entry)
             summary.append(
                 {
                     "queueEntryId": entry.id,
@@ -108,3 +71,57 @@ class WaitingTimeService:
 
         self.db.flush()
         return summary
+
+    def _compute_active_remaining_mins(
+        self, branch_id: str, doctor_id: str, now: datetime
+    ) -> int:
+        active_cons = self.cons_repo.get_active_for_doctor(doctor_id)
+        if active_cons is None or active_cons.branch_id != branch_id:
+            return 0
+
+        elapsed_mins = int((now - active_cons.started_at).total_seconds() // 60)
+        if elapsed_mins < 0:
+            elapsed_mins = 0
+        projected_total = active_cons.expected_duration_mins + active_cons.delay_mins
+        if elapsed_mins > projected_total:
+            overrun = elapsed_mins - projected_total
+            active_cons.delay_mins = active_cons.delay_mins + overrun
+            active_cons.status = "DELAYED"
+            projected_total = active_cons.expected_duration_mins + active_cons.delay_mins
+        raw_remaining = projected_total - elapsed_mins
+        return clamp_positive_floor(raw_remaining, MIN_ACTIVE_REMAINING_FLOOR_MINS)
+
+    def _resolve_notify_threshold(
+        self, branch_id: str, notify_threshold_mins: int | None
+    ) -> int:
+        if notify_threshold_mins is not None:
+            return notify_threshold_mins
+        cfg = self.branch_repo.get_settings(branch_id)
+        return cfg.wait_notify_threshold_mins if cfg is not None else DEFAULT_WAIT_NOTIFY_THRESHOLD_MINS
+
+    def _should_notify_wait_change(
+        self, entry, prev_pos: int | None, threshold: int
+    ) -> bool:
+        position_changed = prev_pos is not None and prev_pos != entry.queue_position
+        last_notified = entry.last_notified_wait_mins
+        if last_notified is None:
+            entry.last_notified_wait_mins = entry.estimated_wait_mins
+            return position_changed
+        diff = custom_abs(entry.estimated_wait_mins - last_notified)
+        if diff >= threshold or position_changed:
+            entry.last_notified_wait_mins = entry.estimated_wait_mins
+            return True
+        return False
+
+    def _notify_wait_update(self, entry) -> None:
+        self.notifier.send(
+            NotificationPayload(
+                notification_type="WAIT_TIME_UPDATED",
+                patient_id=entry.patient_id,
+                message=(
+                    f"Your estimated waiting time updated to {entry.estimated_wait_mins} mins "
+                    f"(Queue position #{entry.queue_position})."
+                ),
+                is_essential=True,
+            )
+        )

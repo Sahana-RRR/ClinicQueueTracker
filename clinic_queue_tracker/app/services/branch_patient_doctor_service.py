@@ -35,15 +35,44 @@ from app.schemas.api_schemas import (
     PatientUpdate,
 )
 from app.services.audit_service import AuditLogService
+from app.services.clinic_helpers import remove_waiting_queue_entry
+from app.utils.constants import (
+    DEFAULT_CLINIC_CLOSE_MINS,
+    DEFAULT_CLINIC_OPEN_MINS,
+    REASSIGNABLE_APPOINTMENT_STATUSES,
+)
 from app.utils.custom_algorithms import (
     custom_trim,
     has_interval_overlap,
+    list_contains,
     minutes_to_time,
     normalize_email,
     time_to_minutes,
 )
 from app.utils.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.utils.security import hash_password
+
+
+def _flag_and_notify_reassignment(
+    queue_repo: QueueRepository,
+    notifier: INotificationService | None,
+    appt,
+    notification_type: str,
+    message: str,
+) -> bool:
+    """Flag an appointment REQUIRES_REASSIGNMENT, clear WAITING queue entry, and notify."""
+    appt.status = "REQUIRES_REASSIGNMENT"
+    removed = remove_waiting_queue_entry(queue_repo, appt.id)
+    if notifier is not None:
+        notifier.send(
+            NotificationPayload(
+                notification_type=notification_type,
+                patient_id=appt.patient_id,
+                message=message,
+                is_essential=True,
+            )
+        )
+    return removed
 
 
 class BranchService:
@@ -143,37 +172,26 @@ class BranchService:
 
         branch.is_active = False
         active_appts = self.appt_repo.list_active_by_branch(branch_id)
+        alt_note = (
+            f" You may transfer to {alt_branch_name}."
+            if alt_branch_name != ""
+            else " Please contact reception to transfer to another branch."
+        )
         flagged_count = 0
         removed_from_queue = 0
         idx = 0
         while idx < len(active_appts):
             appt = active_appts[idx]
-            appt.status = "REQUIRES_REASSIGNMENT"
-            flagged_count = flagged_count + 1
-            q_entry = self.queue_repo.get_by_appointment(appt.id)
-            if q_entry is not None and q_entry.queue_status == "WAITING":
-                q_entry.queue_status = "REMOVED"
-                q_entry.queue_position = 0
-                q_entry.estimated_wait_mins = 0
+            message = (
+                f"{branch.branch_name} is temporarily closed ({req.reason}). "
+                f"Your appointment {appt.appointment_code} requires reassignment."
+                + alt_note
+            )
+            if _flag_and_notify_reassignment(
+                self.queue_repo, notifier, appt, "BRANCH_CLOSED_REASSIGNMENT", message
+            ):
                 removed_from_queue = removed_from_queue + 1
-            if notifier is not None:
-                alt_note = (
-                    f" You may transfer to {alt_branch_name}."
-                    if alt_branch_name != ""
-                    else " Please contact reception to transfer to another branch."
-                )
-                notifier.send(
-                    NotificationPayload(
-                        notification_type="BRANCH_CLOSED_REASSIGNMENT",
-                        patient_id=appt.patient_id,
-                        message=(
-                            f"{branch.branch_name} is temporarily closed ({req.reason}). "
-                            f"Your appointment {appt.appointment_code} requires reassignment."
-                            + alt_note
-                        ),
-                        is_essential=True,
-                    )
-                )
+            flagged_count = flagged_count + 1
             idx = idx + 1
 
         self.audit.record(
@@ -283,22 +301,37 @@ class PatientService:
         appointments = self.appt_repo.list_by_patient(patient_id)
         consultations = self.cons_repo.list_by_patient(patient_id)
         follow_ups = self.fu_repo.list_by_patient(patient_id)
+        authorized_cons_ids = self._referred_consultation_ids(follow_ups, viewer_doctor_id)
 
-        # Follow-up original consultations authorized for viewer_doctor_id
-        authorized_cons_ids: list[str] = []
-        if viewer_doctor_id is not None:
-            fu_auth_idx = 0
-            while fu_auth_idx < len(follow_ups):
-                fu_row = follow_ups[fu_auth_idx]
-                if fu_row.recommended_doctor_id == viewer_doctor_id:
-                    authorized_cons_ids.append(fu_row.original_consultation_id)
-                fu_auth_idx = fu_auth_idx + 1
+        return {
+            "patientId": patient.id,
+            "fullName": patient.full_name,
+            "appointments": self._serialize_appointments(appointments),
+            "consultations": self._serialize_consultations(
+                consultations, include_clinical_notes, viewer_doctor_id, authorized_cons_ids
+            ),
+            "followUps": self._serialize_follow_ups(follow_ups),
+        }
 
-        appt_list: list[dict] = []
+    def _referred_consultation_ids(
+        self, follow_ups: list, viewer_doctor_id: str | None
+    ) -> list[str]:
+        if viewer_doctor_id is None:
+            return []
+        ids: list[str] = []
+        idx = 0
+        while idx < len(follow_ups):
+            if follow_ups[idx].recommended_doctor_id == viewer_doctor_id:
+                ids.append(follow_ups[idx].original_consultation_id)
+            idx = idx + 1
+        return ids
+
+    def _serialize_appointments(self, appointments: list) -> list[dict]:
+        output: list[dict] = []
         idx = 0
         while idx < len(appointments):
             a = appointments[idx]
-            appt_list.append(
+            output.append(
                 {
                     "appointmentId": a.id,
                     "appointmentCode": a.appointment_code,
@@ -311,11 +344,19 @@ class PatientService:
                 }
             )
             idx = idx + 1
+        return output
 
-        cons_list: list[dict] = []
-        c_idx = 0
-        while c_idx < len(consultations):
-            c = consultations[c_idx]
+    def _serialize_consultations(
+        self,
+        consultations: list,
+        include_clinical_notes: bool,
+        viewer_doctor_id: str | None,
+        authorized_cons_ids: list[str],
+    ) -> list[dict]:
+        output: list[dict] = []
+        idx = 0
+        while idx < len(consultations):
+            c = consultations[idx]
             item = {
                 "consultationId": c.id,
                 "appointmentId": c.appointment_id,
@@ -327,25 +368,27 @@ class PatientService:
                 "delayMins": c.delay_mins,
                 "status": c.status,
             }
-            if include_clinical_notes:
-                can_view_notes = viewer_doctor_id is None or c.doctor_id == viewer_doctor_id
-                if not can_view_notes:
-                    a_idx = 0
-                    while a_idx < len(authorized_cons_ids):
-                        if authorized_cons_ids[a_idx] == c.id:
-                            can_view_notes = True
-                            break
-                        a_idx = a_idx + 1
-                if can_view_notes:
-                    item["outcomeNotes"] = c.outcome_notes
-            cons_list.append(item)
-            c_idx = c_idx + 1
+            if include_clinical_notes and self._can_view_consultation_notes(
+                c, viewer_doctor_id, authorized_cons_ids
+            ):
+                item["outcomeNotes"] = c.outcome_notes
+            output.append(item)
+            idx = idx + 1
+        return output
 
-        fu_list: list[dict] = []
-        f_idx = 0
-        while f_idx < len(follow_ups):
-            fu = follow_ups[f_idx]
-            fu_list.append(
+    def _can_view_consultation_notes(
+        self, cons, viewer_doctor_id: str | None, authorized_cons_ids: list[str]
+    ) -> bool:
+        if viewer_doctor_id is None or cons.doctor_id == viewer_doctor_id:
+            return True
+        return list_contains(authorized_cons_ids, cons.id)
+
+    def _serialize_follow_ups(self, follow_ups: list) -> list[dict]:
+        output: list[dict] = []
+        idx = 0
+        while idx < len(follow_ups):
+            fu = follow_ups[idx]
+            output.append(
                 {
                     "followUpId": fu.id,
                     "originalConsultationId": fu.original_consultation_id,
@@ -356,15 +399,8 @@ class PatientService:
                     "actualVisitDate": fu.actual_visit_date,
                 }
             )
-            f_idx = f_idx + 1
-
-        return {
-            "patientId": patient.id,
-            "fullName": patient.full_name,
-            "appointments": appt_list,
-            "consultations": cons_list,
-            "followUps": fu_list,
-        }
+            idx = idx + 1
+        return output
 
 
 class DoctorService:
@@ -492,36 +528,23 @@ class DoctorService:
         idx = 0
         while idx < len(appts):
             a = appts[idx]
-            if (req.branch_id is None or a.branch_id == req.branch_id) and a.status in (
-                "SCHEDULED",
-                "CHECKED_IN",
-                "WAITING",
+            if (
+                (req.branch_id is None or a.branch_id == req.branch_id)
+                and a.status in REASSIGNABLE_APPOINTMENT_STATUSES
             ):
                 st = time_to_minutes(a.appointment_time)
                 en = st + a.expected_duration_mins
-                overlaps = is_full_day or has_interval_overlap(st, en, leave_interval, buffer_mins=0)
-                if overlaps:
-                    a.status = "REQUIRES_REASSIGNMENT"
-                    flagged_count = flagged_count + 1
-                    q_entry = self.queue_repo.get_by_appointment(a.id)
-                    if q_entry is not None and q_entry.queue_status == "WAITING":
-                        q_entry.queue_status = "REMOVED"
-                        q_entry.queue_position = 0
-                        q_entry.estimated_wait_mins = 0
+                if is_full_day or has_interval_overlap(st, en, leave_interval, buffer_mins=0):
+                    message = (
+                        f"{doc.full_name} is on leave/break on {req.leave_date}. "
+                        f"Your appointment {a.appointment_code} ({a.appointment_time}) "
+                        "requires reassignment or rebooking."
+                    )
+                    if _flag_and_notify_reassignment(
+                        self.queue_repo, self.notifier, a, "DOCTOR_LEAVE_REASSIGNMENT", message
+                    ):
                         removed_from_queue = removed_from_queue + 1
-                    if self.notifier is not None:
-                        self.notifier.send(
-                            NotificationPayload(
-                                notification_type="DOCTOR_LEAVE_REASSIGNMENT",
-                                patient_id=a.patient_id,
-                                message=(
-                                    f"{doc.full_name} is on leave/break on {req.leave_date}. "
-                                    f"Your appointment {a.appointment_code} ({a.appointment_time}) "
-                                    "requires reassignment or rebooking."
-                                ),
-                                is_essential=True,
-                            )
-                        )
+                    flagged_count = flagged_count + 1
             idx = idx + 1
 
         self.audit.record(
@@ -559,32 +582,24 @@ class DoctorService:
             idx = 0
             while idx < len(appts):
                 a = appts[idx]
-                if (req.branch_id is None or a.branch_id == req.branch_id) and a.status in (
-                    "SCHEDULED",
-                    "CHECKED_IN",
-                    "WAITING",
+                if (
+                    (req.branch_id is None or a.branch_id == req.branch_id)
+                    and a.status in REASSIGNABLE_APPOINTMENT_STATUSES
                 ):
-                    a.status = "REQUIRES_REASSIGNMENT"
-                    flagged_count = flagged_count + 1
-                    q_entry = self.queue_repo.get_by_appointment(a.id)
-                    if q_entry is not None and q_entry.queue_status == "WAITING":
-                        q_entry.queue_status = "REMOVED"
-                        q_entry.queue_position = 0
-                        q_entry.estimated_wait_mins = 0
+                    message = (
+                        f"{doc.full_name} is temporarily unavailable. Your appointment "
+                        f"{a.appointment_code} ({a.appointment_date} {a.appointment_time}) "
+                        "requires reassignment or rebooking."
+                    )
+                    if _flag_and_notify_reassignment(
+                        self.queue_repo,
+                        self.notifier,
+                        a,
+                        "DOCTOR_UNAVAILABLE_REASSIGNMENT",
+                        message,
+                    ):
                         removed_from_queue_count = removed_from_queue_count + 1
-                    if self.notifier is not None:
-                        self.notifier.send(
-                            NotificationPayload(
-                                notification_type="DOCTOR_UNAVAILABLE_REASSIGNMENT",
-                                patient_id=a.patient_id,
-                                message=(
-                                    f"{doc.full_name} is temporarily unavailable. Your appointment "
-                                    f"{a.appointment_code} ({a.appointment_date} {a.appointment_time}) "
-                                    "requires reassignment or rebooking."
-                                ),
-                                is_essential=True,
-                            )
-                        )
+                    flagged_count = flagged_count + 1
                 idx = idx + 1
 
         self.audit.record(
@@ -622,32 +637,50 @@ class DoctorService:
         if self.branch_repo.get_by_id(branch_id) is None:
             raise NotFoundError("Branch not found", "BRANCH_NOT_FOUND")
 
-        parsed_date = datetime.strptime(target_date, "%Y-%m-%d").date()
-        weekday = parsed_date.weekday()
-
-        schedules = self.doc_repo.get_schedules(doctor_id, branch_id=branch_id)
-        matching_sched: DoctorSchedule | None = None
-        s_idx = 0
-        while s_idx < len(schedules):
-            if schedules[s_idx].day_of_week == weekday and schedules[s_idx].is_working_day:
-                matching_sched = schedules[s_idx]
-                break
-            s_idx = s_idx + 1
-
+        matching_sched = self._find_working_schedule(doctor_id, branch_id, target_date)
         if matching_sched is None:
             return []
 
+        blocked_intervals = self._collect_blocked_intervals(doctor_id, branch_id, target_date)
+        if blocked_intervals is None:
+            return []  # Full day leave
+
+        start_min, end_min = self._clamp_schedule_to_clinic_hours(branch_id, matching_sched)
+        duration = doc.consultation_duration_mins
+        slots: list[str] = []
+        cursor = start_min
+        while cursor + duration <= end_min:
+            if not has_interval_overlap(cursor, cursor + duration, blocked_intervals, buffer_mins=0):
+                slots.append(minutes_to_time(cursor))
+            cursor = cursor + duration
+        return slots
+
+    def _find_working_schedule(
+        self, doctor_id: str, branch_id: str, target_date: str
+    ) -> DoctorSchedule | None:
+        weekday = datetime.strptime(target_date, "%Y-%m-%d").date().weekday()
+        schedules = self.doc_repo.get_schedules(doctor_id, branch_id=branch_id)
+        idx = 0
+        while idx < len(schedules):
+            sched = schedules[idx]
+            if sched.day_of_week == weekday and sched.is_working_day:
+                return sched
+            idx = idx + 1
+        return None
+
+    def _collect_blocked_intervals(
+        self, doctor_id: str, branch_id: str, target_date: str
+    ) -> list[tuple[int, int]] | None:
+        """Return blocked (start, end) minute intervals, or None for full-day leave."""
+        blocked: list[tuple[int, int]] = []
         leaves = self.doc_repo.get_leaves_for_date(doctor_id, target_date)
-        blocked_intervals: list[tuple[int, int]] = []
         l_idx = 0
         while l_idx < len(leaves):
             lv = leaves[l_idx]
-            if lv.branch_id is not None and lv.branch_id != branch_id:
-                l_idx = l_idx + 1
-                continue
-            if lv.start_time is None or lv.end_time is None:
-                return []  # Full day leave
-            blocked_intervals.append((time_to_minutes(lv.start_time), time_to_minutes(lv.end_time)))
+            if lv.branch_id is None or lv.branch_id == branch_id:
+                if lv.start_time is None or lv.end_time is None:
+                    return None
+                blocked.append((time_to_minutes(lv.start_time), time_to_minutes(lv.end_time)))
             l_idx = l_idx + 1
 
         active_appts = self.appt_repo.get_active_for_doctor_on_date(branch_id, doctor_id, target_date)
@@ -655,23 +688,20 @@ class DoctorService:
         while a_idx < len(active_appts):
             ap = active_appts[a_idx]
             st = time_to_minutes(ap.appointment_time)
-            blocked_intervals.append((st, st + ap.expected_duration_mins))
+            blocked.append((st, st + ap.expected_duration_mins))
             a_idx = a_idx + 1
+        return blocked
 
+    def _clamp_schedule_to_clinic_hours(
+        self, branch_id: str, sched: DoctorSchedule
+    ) -> tuple[int, int]:
         cfg = self.branch_repo.get_settings(branch_id)
-        clinic_open = time_to_minutes(cfg.clinic_open_time) if cfg is not None else 540
-        clinic_close = time_to_minutes(cfg.clinic_close_time) if cfg is not None else 1200
-
-        sched_start = time_to_minutes(matching_sched.start_time)
-        sched_end = time_to_minutes(matching_sched.end_time)
+        clinic_open = time_to_minutes(cfg.clinic_open_time) if cfg is not None else DEFAULT_CLINIC_OPEN_MINS
+        clinic_close = (
+            time_to_minutes(cfg.clinic_close_time) if cfg is not None else DEFAULT_CLINIC_CLOSE_MINS
+        )
+        sched_start = time_to_minutes(sched.start_time)
+        sched_end = time_to_minutes(sched.end_time)
         effective_start = sched_start if sched_start > clinic_open else clinic_open
         effective_end = sched_end if sched_end < clinic_close else clinic_close
-
-        duration = doc.consultation_duration_mins
-        slots: list[str] = []
-        cursor = effective_start
-        while cursor + duration <= effective_end:
-            if not has_interval_overlap(cursor, cursor + duration, blocked_intervals, buffer_mins=0):
-                slots.append(minutes_to_time(cursor))
-            cursor = cursor + duration
-        return slots
+        return effective_start, effective_end
