@@ -4,6 +4,7 @@ from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.interfaces.notification_interface import INotificationService
 from app.models.domain_models import User
@@ -12,7 +13,6 @@ from app.services.notification_service import (
     CompositeNotificationService,
     ConsoleNotificationService,
     EmailNotificationService,
-    SMSNotificationService,
 )
 from app.utils.custom_algorithms import list_contains
 from app.utils.exceptions import ForbiddenError, UnauthorizedError
@@ -22,15 +22,13 @@ bearer_scheme = HTTPBearer(auto_error=False)
 
 
 def get_notification_service(db: Session = Depends(get_db)) -> INotificationService:
-    """Provide INotificationService abstraction composed of Console, Email, and SMS channels."""
-    return CompositeNotificationService(
-        db=db,
-        channels=[
-            ConsoleNotificationService(db),
-            EmailNotificationService(db),
-            SMSNotificationService(db),
-        ],
+    """Send exactly one notification per event (real SMTP when enabled, else Console)."""
+    active_channel: INotificationService = (
+        EmailNotificationService(db)
+        if settings.smtp_enabled
+        else ConsoleNotificationService(db)
     )
+    return CompositeNotificationService(db=db, channels=[active_channel])
 
 
 def get_current_user(

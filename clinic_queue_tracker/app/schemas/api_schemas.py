@@ -131,8 +131,8 @@ class DoctorCreate(BaseModel):
     specialization: str = Field(min_length=2, max_length=100)
     consultation_duration_mins: int = Field(default=15, ge=5, le=180)
     branch_id: str | None = None
-    start_time: str = "09:00"
-    end_time: str = "17:00"
+    start_time: str | None = None
+    end_time: str | None = None
 
 
 class DoctorScheduleCreate(BaseModel):
@@ -141,6 +141,15 @@ class DoctorScheduleCreate(BaseModel):
     start_time: str
     end_time: str
     is_working_day: bool = True
+
+
+class DoctorScheduleOverrideCreate(BaseModel):
+    branch_id: str
+    override_date: str  # YYYY-MM-DD
+    start_time: str | None = None
+    end_time: str | None = None
+    is_working_day: bool = True
+    reason: str = ""
 
 
 class DoctorBreakCreate(BaseModel):
@@ -170,6 +179,7 @@ class AppointmentReschedule(BaseModel):
     appointment_date: str
     appointment_time: str
     branch_id: str | None = None
+    doctor_id: str | None = None
 
 
 class AppointmentCancel(BaseModel):

@@ -121,7 +121,7 @@ def clinic_setup():
         },
     )
 
-    # Dr. Kumar works overlapping shifts across Branch A & B to exercise cross-branch overlap guard
+    # Dr. Kumar works split shifts across Branch A (09:00-13:00) & B (14:00-18:00) with a 1-hour gap
     dr_kumar = client.post(
         "/api/doctors",
         headers=ah,
@@ -136,8 +136,7 @@ def clinic_setup():
             "end_time": "13:00",
         },
     ).json()
-    _add_daily_schedule(client, ah, dr_kumar["doctorId"], b_east["branchId"], "09:00", "18:00")
-    _add_daily_schedule(client, ah, dr_kumar["doctorId"], b_main["branchId"], "09:00", "13:00")
+    _add_daily_schedule(client, ah, dr_kumar["doctorId"], b_east["branchId"], "14:00", "18:00")
 
     dr_meera = client.post(
         "/api/doctors",

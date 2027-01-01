@@ -553,11 +553,14 @@ class QueueManagementService:
         idx = 0
         while idx < len(active):
             q = active[idx]
+            patient = self.patient_repo.get_by_id(q.patient_id)
             output.append(
                 {
                     "queueEntryId": q.id,
                     "appointmentId": q.appointment_id,
                     "patientId": q.patient_id,
+                    "patientName": patient.full_name if patient is not None else "Unknown Patient",
+                    "patientPhone": patient.phone if patient is not None else "",
                     "doctorId": q.doctor_id,
                     "branchId": q.branch_id,
                     "queuePosition": q.queue_position,

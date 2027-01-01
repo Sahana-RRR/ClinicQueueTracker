@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.dependencies import get_current_user, get_notification_service, require_roles
+from app.dependencies import get_current_user, get_notification_service, get_optional_user, require_roles
 from app.interfaces.notification_interface import INotificationService
 from app.models.domain_models import User
 from app.repositories.clinic_repositories import DoctorRepository, PatientRepository
@@ -16,6 +16,7 @@ from app.schemas.api_schemas import (
     DoctorBreakCreate,
     DoctorCreate,
     DoctorScheduleCreate,
+    DoctorScheduleOverrideCreate,
     PatientCreate,
     PatientUpdate,
 )
@@ -24,6 +25,7 @@ from app.utils.constants import (
     ADMIN_ONLY_LIST,
     ADMIN_RECEPTIONIST_LIST,
     DOCTOR_ADMIN_LIST,
+    MIN_BOOKING_LEAD_TIME_MINS,
     ROLE_ADMIN,
     ROLE_DOCTOR,
     ROLE_PATIENT,
@@ -217,10 +219,16 @@ def list_doctors(
     specialization: str | None = None,
     available: bool = False,
     branch_id: str | None = Query(default=None, alias="branchId"),
+    include_inactive: bool = Query(default=False, alias="includeInactive"),
     db: Session = Depends(get_db),
+    actor: User | None = Depends(get_optional_user),
 ):
+    allow_inactive = include_inactive and actor is not None and actor.role == "ADMIN"
     docs = DoctorService(db).list_doctors(
-        specialization=specialization, available_only=available, branch_id=branch_id
+        specialization=specialization,
+        available_only=available,
+        branch_id=branch_id,
+        include_inactive=allow_inactive,
     )
     out: list[dict] = []
     idx = 0
@@ -234,6 +242,34 @@ def list_doctors(
                 "consultationDurationMins": d.consultation_duration_mins,
                 "availabilityStatus": d.availability_status,
                 "isActive": d.is_active,
+            }
+        )
+        idx = idx + 1
+    return out
+
+
+@router.get("/doctors/{doctor_id}/schedules")
+def list_doctor_schedules(
+    doctor_id: str,
+    branch_id: str | None = Query(default=None, alias="branchId"),
+    db: Session = Depends(get_db),
+    staff: User = Depends(require_roles(DOCTOR_ADMIN_LIST)),
+):
+    _authorize_doctor_self_or_admin(db, doctor_id, staff)
+    rows = DoctorService(db).list_schedules(doctor_id, branch_id=branch_id)
+    out: list[dict] = []
+    idx = 0
+    while idx < len(rows):
+        s = rows[idx]
+        out.append(
+            {
+                "scheduleId": s.id,
+                "doctorId": s.doctor_id,
+                "branchId": s.branch_id,
+                "dayOfWeek": s.day_of_week,
+                "startTime": s.start_time,
+                "endTime": s.end_time,
+                "isWorkingDay": s.is_working_day,
             }
         )
         idx = idx + 1
@@ -257,6 +293,60 @@ def add_doctor_schedule(
         "startTime": s.start_time,
         "endTime": s.end_time,
     }
+
+
+@router.get("/doctors/{doctor_id}/schedule-overrides")
+def list_doctor_schedule_overrides(
+    doctor_id: str,
+    branch_id: str | None = Query(default=None, alias="branchId"),
+    db: Session = Depends(get_db),
+    staff: User = Depends(require_roles(DOCTOR_ADMIN_LIST)),
+):
+    _authorize_doctor_self_or_admin(db, doctor_id, staff)
+    rows = DoctorService(db).list_schedule_overrides(doctor_id, branch_id=branch_id)
+    out: list[dict] = []
+    idx = 0
+    while idx < len(rows):
+        ov = rows[idx]
+        out.append(
+            {
+                "overrideId": ov.id,
+                "doctorId": ov.doctor_id,
+                "branchId": ov.branch_id,
+                "overrideDate": ov.override_date,
+                "startTime": ov.start_time,
+                "endTime": ov.end_time,
+                "isWorkingDay": ov.is_working_day,
+                "reason": ov.reason,
+            }
+        )
+        idx = idx + 1
+    return out
+
+
+@router.post("/doctors/{doctor_id}/schedule-overrides", status_code=status.HTTP_201_CREATED)
+def upsert_doctor_schedule_override(
+    doctor_id: str,
+    req: DoctorScheduleOverrideCreate,
+    db: Session = Depends(get_db),
+    staff: User = Depends(require_roles(DOCTOR_ADMIN_LIST)),
+    notifier: INotificationService = Depends(get_notification_service),
+):
+    _authorize_doctor_self_or_admin(db, doctor_id, staff)
+    return DoctorService(db, notifier=notifier).upsert_schedule_override(
+        doctor_id, req, actor_id=staff.id
+    )
+
+
+@router.delete("/doctors/{doctor_id}/schedule-overrides/{override_id}")
+def delete_doctor_schedule_override(
+    doctor_id: str,
+    override_id: str,
+    db: Session = Depends(get_db),
+    staff: User = Depends(require_roles(DOCTOR_ADMIN_LIST)),
+):
+    _authorize_doctor_self_or_admin(db, doctor_id, staff)
+    return DoctorService(db).delete_schedule_override(doctor_id, override_id, actor_id=staff.id)
 
 
 @router.post("/doctors/{doctor_id}/breaks", status_code=status.HTTP_201_CREATED)
@@ -288,8 +378,18 @@ def deactivate_doctor(
     doctor_id: str,
     db: Session = Depends(get_db),
     admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
+    notifier: INotificationService = Depends(get_notification_service),
 ):
-    return DoctorService(db).deactivate_doctor(doctor_id, actor_id=admin.id)
+    return DoctorService(db, notifier=notifier).deactivate_doctor(doctor_id, actor_id=admin.id)
+
+
+@router.patch("/doctors/{doctor_id}/reactivate")
+def reactivate_doctor(
+    doctor_id: str,
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
+):
+    return DoctorService(db).reactivate_doctor(doctor_id, actor_id=admin.id)
 
 
 @router.get("/doctors/{doctor_id}/slots")
@@ -297,7 +397,17 @@ def get_doctor_slots(
     doctor_id: str,
     branch_id: str = Query(alias="branchId"),
     date: str = Query(),
+    for_emergency: bool = Query(default=False, alias="forEmergency"),
     db: Session = Depends(get_db),
 ):
-    slots = DoctorService(db).get_available_slots(doctor_id, branch_id, date)
-    return {"doctorId": doctor_id, "branchId": branch_id, "date": date, "availableSlots": slots}
+    lead_mins = 0 if for_emergency else MIN_BOOKING_LEAD_TIME_MINS
+    slots, reason = DoctorService(db).get_available_slots_with_reason(
+        doctor_id, branch_id, date, min_lead_mins=lead_mins
+    )
+    return {
+        "doctorId": doctor_id,
+        "branchId": branch_id,
+        "date": date,
+        "availableSlots": slots,
+        "reason": reason,
+    }

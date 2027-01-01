@@ -10,6 +10,7 @@ from app.repositories.clinic_repositories import (
     ConsultationRepository,
     DoctorRepository,
     FollowUpRepository,
+    PatientRepository,
     QueueRepository,
 )
 from app.schemas.api_schemas import (
@@ -33,6 +34,7 @@ class ConsultationService:
         self.cons_repo = ConsultationRepository(db)
         self.appt_repo = AppointmentRepository(db)
         self.doc_repo = DoctorRepository(db)
+        self.patient_repo = PatientRepository(db)
         self.queue_repo = QueueRepository(db)
         self.fu_repo = FollowUpRepository(db)
         self.wait_service = WaitingTimeService(db, notifier)
@@ -92,10 +94,14 @@ class ConsultationService:
         linked_follow_up = self._build_linked_follow_up_context(appt)
         self.audit.record(actor.id, "CONSULTATION_STARTED", "CONSULTATION", cons.id, new_value=cons.patient_id)
         self.db.commit()
+        patient = self.patient_repo.get_by_id(cons.patient_id)
         return {
             "consultationId": cons.id,
             "appointmentId": cons.appointment_id,
             "patientId": cons.patient_id,
+            "patientName": patient.full_name if patient is not None else "Unknown Patient",
+            "patientAge": patient.age if patient is not None else None,
+            "patientPhone": patient.phone if patient is not None else "",
             "doctorId": cons.doctor_id,
             "branchId": cons.branch_id,
             "status": cons.status,

@@ -1,7 +1,7 @@
 """Appointment booking, validation, multi-branch check-in, transfer, and follow-up booking."""
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -45,6 +45,7 @@ from app.utils.constants import (
 )
 from app.utils.custom_algorithms import (
     custom_lowercase,
+    custom_sort_by_key,
     has_interval_overlap,
     list_contains,
     time_to_minutes,
@@ -56,7 +57,7 @@ from app.utils.exceptions import (
     NotFoundError,
     UnprocessableError,
 )
-from app.utils.time_utils import clinic_now_naive
+from app.utils.time_utils import clinic_now_naive, ensure_booking_window, parse_iso_date
 
 
 class AppointmentService:
@@ -166,6 +167,8 @@ class AppointmentService:
         if not doctor.is_active or doctor.availability_status == "UNAVAILABLE":
             raise ConflictError("Doctor is unavailable", "DOCTOR_UNAVAILABLE")
 
+        ensure_booking_window(appt_date, appt_time, self._now_naive())
+
         available_slots = self.doc_service.get_available_slots(doctor.id, branch_id, appt_date)
         if not list_contains(available_slots, appt_time):
             raise ConflictError(
@@ -232,7 +235,7 @@ class AppointmentService:
                 notification_type="APPOINTMENT_CONFIRMED",
                 patient_id=appt.patient_id,
                 message=(
-                    f"Appointment {appt.appointment_code} confirmed for {appt.appointment_date} "
+                    f"Appointment confirmed with {doctor.full_name} on {appt.appointment_date} "
                     f"at {appt.appointment_time}."
                 ),
                 is_essential=True,
@@ -295,6 +298,133 @@ class AppointmentService:
             raise NotFoundError("Appointment not found", "APPOINTMENT_NOT_FOUND")
         return appt
 
+    def _serialize_appointment_row(self, appt: Appointment) -> dict:
+        patient = self.patient_repo.get_by_id(appt.patient_id)
+        doctor = self.doc_repo.get_by_id(appt.doctor_id)
+        branch = self.branch_repo.get_by_id(appt.branch_id)
+        q_entry = self.queue_repo.get_by_appointment(appt.id)
+        return {
+            "appointmentId": appt.id,
+            "patientId": appt.patient_id,
+            "patientName": patient.full_name if patient is not None else "Unknown",
+            "patientPhone": patient.phone if patient is not None else "",
+            "doctorId": appt.doctor_id,
+            "doctorName": doctor.full_name if doctor is not None else "Unknown",
+            "specialization": doctor.specialization if doctor is not None else "",
+            "branchId": appt.branch_id,
+            "branchName": branch.branch_name if branch is not None else "",
+            "appointmentDate": appt.appointment_date,
+            "appointmentTime": appt.appointment_time,
+            "bookingType": appt.booking_type,
+            "status": appt.status,
+            "isLateArrival": appt.is_late_arrival,
+            "queueEntryId": q_entry.id if q_entry is not None else None,
+            "queuePosition": q_entry.queue_position if q_entry is not None else None,
+            "priorityLevel": q_entry.priority_level if q_entry is not None else None,
+            "queueStatus": q_entry.queue_status if q_entry is not None else None,
+            "estimatedWaitMins": q_entry.estimated_wait_mins if q_entry is not None else None,
+            "arrivalTime": q_entry.arrival_time.isoformat() if q_entry is not None else None,
+            "rejoinCount": q_entry.rejoin_count if q_entry is not None else 0,
+        }
+
+    def list_appointments_for_day(
+        self,
+        appointment_date: str,
+        branch_id: str | None = None,
+        doctor_id: str | None = None,
+    ) -> list[dict]:
+        rows = self.appt_repo.list_by_date(appointment_date, branch_id=branch_id)
+        filtered: list[Appointment] = []
+        idx = 0
+        while idx < len(rows):
+            appt = rows[idx]
+            if doctor_id is None or appt.doctor_id == doctor_id:
+                filtered.append(appt)
+            idx = idx + 1
+
+        ordered = custom_sort_by_key(
+            filtered,
+            lambda a: (a.appointment_time, a.created_at),
+            descending=False,
+        )
+        out: list[dict] = []
+        idx = 0
+        while idx < len(ordered):
+            out.append(self._serialize_appointment_row(ordered[idx]))
+            idx = idx + 1
+        return out
+
+    def list_upcoming_appointments(
+        self,
+        start_date: str,
+        days: int = 7,
+        branch_id: str | None = None,
+        doctor_id: str | None = None,
+    ) -> dict:
+        start_dt = parse_iso_date(start_date)
+        end_dt = start_dt + timedelta(days=days - 1)
+        end_date = end_dt.isoformat()
+        rows = self.appt_repo.list_by_date_range(start_date, end_date, branch_id=branch_id)
+
+        filtered: list[Appointment] = []
+        idx = 0
+        while idx < len(rows):
+            appt = rows[idx]
+            if doctor_id is None or appt.doctor_id == doctor_id:
+                filtered.append(appt)
+            idx = idx + 1
+
+        ordered = custom_sort_by_key(
+            filtered,
+            lambda a: (a.appointment_date, a.appointment_time, a.created_at),
+            descending=False,
+        )
+
+        counts_by_date: dict[str, dict[str, int]] = {}
+        day_idx = 0
+        while day_idx < days:
+            d_str = (start_dt + timedelta(days=day_idx)).isoformat()
+            counts_by_date[d_str] = {"total": 0, "booked": 0}
+            day_idx = day_idx + 1
+
+        serialized: list[dict] = []
+        total_booked = 0
+        idx = 0
+        while idx < len(ordered):
+            appt = ordered[idx]
+            item = self._serialize_appointment_row(appt)
+            serialized.append(item)
+            bucket = counts_by_date.get(appt.appointment_date)
+            if bucket is not None:
+                bucket["total"] = bucket["total"] + 1
+                if appt.status == "SCHEDULED":
+                    bucket["booked"] = bucket["booked"] + 1
+                    total_booked = total_booked + 1
+            idx = idx + 1
+
+        daily_summary: list[dict] = []
+        day_idx = 0
+        while day_idx < days:
+            d_str = (start_dt + timedelta(days=day_idx)).isoformat()
+            bucket = counts_by_date[d_str]
+            daily_summary.append(
+                {
+                    "date": d_str,
+                    "totalCount": bucket["total"],
+                    "bookedCount": bucket["booked"],
+                }
+            )
+            day_idx = day_idx + 1
+
+        return {
+            "startDate": start_date,
+            "endDate": end_date,
+            "days": days,
+            "totalUpcomingBooked": total_booked,
+            "dailySummary": daily_summary,
+            "appointments": serialized,
+        }
+
     def _authorize_patient_or_staff(self, appt: Appointment, actor: User) -> None:
         if actor.role in STAFF_ROLES:
             return
@@ -315,9 +445,21 @@ class AppointmentService:
             raise UnprocessableError(
                 f"Cannot reschedule appointment in {appt.status} state", "INVALID_STATE_TRANSITION"
             )
+        if actor.role == "PATIENT" and appt.status == "SCHEDULED":
+            cfg = self.branch_repo.get_settings(appt.branch_id)
+            grace_mins = cfg.no_show_grace_mins if cfg is not None else DEFAULT_GRACE_PERIOD_MINS
+            slot_dt = datetime.strptime(f"{appt.appointment_date} {appt.appointment_time}", "%Y-%m-%d %H:%M")
+            elapsed_mins = (self._now_naive() - slot_dt).total_seconds() / 60.0
+            if elapsed_mins > grace_mins:
+                raise ForbiddenError(
+                    "This appointment slot has already passed and can no longer be rescheduled. "
+                    "Please book a new appointment or contact Receptionist.",
+                    "RESCHEDULE_CUTOFF_PASSED",
+                )
 
         target_branch = req.branch_id if req.branch_id is not None else appt.branch_id
-        doctor = self.doc_service.get_doctor(appt.doctor_id)
+        current_doc = self.doc_service.get_doctor(appt.doctor_id)
+        doctor = self._resolve_reschedule_doctor(current_doc, req.doctor_id)
         self._validate_slot_and_patient(
             appt.patient_id,
             doctor,
@@ -327,8 +469,15 @@ class AppointmentService:
             ignore_appointment_id=appt.id,
         )
 
-        prev = {"date": appt.appointment_date, "time": appt.appointment_time, "branch": appt.branch_id}
+        prev = {
+            "date": appt.appointment_date,
+            "time": appt.appointment_time,
+            "branch": appt.branch_id,
+            "doctorId": appt.doctor_id,
+        }
         appt.branch_id = target_branch
+        appt.doctor_id = doctor.id
+        appt.expected_duration_mins = doctor.consultation_duration_mins
         appt.appointment_date = req.appointment_date
         appt.appointment_time = req.appointment_time
         appt.status = "SCHEDULED"
@@ -344,19 +493,40 @@ class AppointmentService:
             "APPOINTMENT",
             appt.id,
             previous_value=prev,
-            new_value={"date": appt.appointment_date, "time": appt.appointment_time, "branch": appt.branch_id},
+            new_value={
+                "date": appt.appointment_date,
+                "time": appt.appointment_time,
+                "branch": appt.branch_id,
+                "doctorId": appt.doctor_id,
+            },
         )
         self.notifier.send(
             NotificationPayload(
                 notification_type="APPOINTMENT_RESCHEDULED",
                 patient_id=appt.patient_id,
-                message=f"Appointment {appt.appointment_code} rescheduled to {appt.appointment_date} {appt.appointment_time}.",
+                message=(
+                    f"Appointment rescheduled with {doctor.full_name} to {appt.appointment_date} "
+                    f"at {appt.appointment_time}."
+                ),
                 is_essential=True,
             )
         )
         self.db.commit()
         self.db.refresh(appt)
         return appt
+
+    def _resolve_reschedule_doctor(self, current_doc: Doctor, target_doctor_id: str | None) -> Doctor:
+        if target_doctor_id is None or target_doctor_id == current_doc.id:
+            return current_doc
+        target_doc = self.doc_service.get_doctor(target_doctor_id)
+        if not target_doc.is_active or target_doc.availability_status != "AVAILABLE":
+            raise ConflictError("Selected doctor is not available", "DOCTOR_UNAVAILABLE")
+        if custom_lowercase(target_doc.specialization) != custom_lowercase(current_doc.specialization):
+            raise ConflictError(
+                f"Rescheduled doctor must be in the same department ({current_doc.specialization})",
+                "DIFFERENT_SPECIALIZATION",
+            )
+        return target_doc
 
     def cancel_appointment(self, appointment_id: str, req: AppointmentCancel, actor: User) -> Appointment:
         appt = self.get_appointment(appointment_id)
@@ -383,11 +553,16 @@ class AppointmentService:
             new_value="CANCELLED",
             reason=req.reason,
         )
+        doc_for_msg = self.doc_repo.get_by_id(appt.doctor_id)
+        doc_label = doc_for_msg.full_name if doc_for_msg is not None else "your doctor"
         self.notifier.send(
             NotificationPayload(
                 notification_type="APPOINTMENT_CANCELLED",
                 patient_id=appt.patient_id,
-                message=f"Appointment {appt.appointment_code} has been cancelled.",
+                message=(
+                    f"Appointment with {doc_label} on {appt.appointment_date} "
+                    f"at {appt.appointment_time} has been cancelled."
+                ),
                 is_essential=True,
             )
         )
@@ -435,12 +610,15 @@ class AppointmentService:
         appt.status = "WAITING"
         q_entry = self.queue_service.add_checked_in_appointment(appt, now, priority_level=PRIORITY_NORMAL)
         self.audit.record(actor.id, "PATIENT_CHECKED_IN", "APPOINTMENT", appt.id, new_value="WAITING")
+        doc_for_msg = self.doc_repo.get_by_id(appt.doctor_id)
+        doc_label = doc_for_msg.full_name if doc_for_msg is not None else "your doctor"
         self.notifier.send(
             NotificationPayload(
                 notification_type="CHECK_IN_CONFIRMED",
                 patient_id=appt.patient_id,
                 message=(
-                    f"Checked in for {appt.appointment_code}. Queue position: #{q_entry.queue_position}, "
+                    f"Checked in for your appointment with {doc_label}. "
+                    f"Queue position: #{q_entry.queue_position}, "
                     f"Est wait: {q_entry.estimated_wait_mins} mins."
                 ),
                 is_essential=True,

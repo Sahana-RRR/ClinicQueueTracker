@@ -13,6 +13,7 @@ from app.services.audit_service import AuditLogService
 from app.services.report_service import ReportService
 from app.services.rule_engine import RuleEngineService
 from app.utils.constants import ADMIN_ONLY_LIST, ADMIN_RECEPTIONIST_LIST, STAFF_LIST
+from app.utils.exceptions import NotFoundError
 
 router = APIRouter(prefix="/api", tags=["Rules, Notifications, Reports & Audit"])
 
@@ -41,6 +42,33 @@ def get_my_notifications(
         )
         idx = idx + 1
     return out
+
+
+@router.delete("/notifications/me/{notification_id}")
+def delete_my_notification(
+    notification_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    patient = PatientRepository(db).get_by_user_id(user.id)
+    pid = patient.id if patient is not None else None
+    deleted = NotificationRepository(db).delete_for_user(notification_id, user.id, patient_id=pid)
+    if not deleted:
+        raise NotFoundError("Notification not found", "NOTIFICATION_NOT_FOUND")
+    db.commit()
+    return {"notificationId": notification_id, "deleted": True}
+
+
+@router.delete("/notifications/me")
+def clear_my_notifications(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    patient = PatientRepository(db).get_by_user_id(user.id)
+    pid = patient.id if patient is not None else None
+    count = NotificationRepository(db).clear_for_user(user.id, patient_id=pid)
+    db.commit()
+    return {"deletedCount": count}
 
 
 @router.post("/admin/rules/no-show-sweep")
@@ -104,23 +132,4 @@ def get_audit_logs(
     db: Session = Depends(get_db),
     _admin: User = Depends(require_roles(ADMIN_ONLY_LIST)),
 ):
-    rows = AuditLogService(db).list_recent(entity_type=entity_type, limit=limit)
-    out: list[dict] = []
-    idx = 0
-    while idx < len(rows):
-        a = rows[idx]
-        out.append(
-            {
-                "auditId": a.id,
-                "actorUserId": a.actor_user_id,
-                "action": a.action,
-                "entityType": a.entity_type,
-                "entityId": a.entity_id,
-                "previousValue": a.previous_value,
-                "newValue": a.new_value,
-                "reason": a.reason,
-                "createdAt": a.created_at.isoformat(),
-            }
-        )
-        idx = idx + 1
-    return out
+    return AuditLogService(db).list_recent_enriched(entity_type=entity_type, limit=limit)

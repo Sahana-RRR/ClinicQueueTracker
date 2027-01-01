@@ -10,7 +10,7 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap"
     rel="stylesheet"
   />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=4" />
 </head>
 <body>
   <!-- AUTH VIEW -->
@@ -57,7 +57,7 @@
       <div class="auth-card">
         <div class="segmented-tabs" role="tablist">
           <button type="button" id="tab-login" class="tab-btn active" data-auth-tab="login">Sign In</button>
-          <button type="button" id="tab-signup" class="tab-btn" data-auth-tab="signup">Patient Sign Up</button>
+          <button type="button" id="tab-signup" class="tab-btn" data-auth-tab="signup">Sign Up</button>
         </div>
 
         <div id="auth-error" class="alert alert-error hidden" role="alert"></div>
@@ -157,7 +157,7 @@
         <div class="topbar-right">
           <button type="button" id="refresh-btn" class="btn btn-secondary btn-sm">↻ Refresh</button>
           <button type="button" id="notif-btn" class="btn btn-secondary btn-sm">
-            Alerts <span id="notif-count" class="count-badge">0</span>
+            Notifications <span id="notif-count" class="count-badge">0</span>
           </button>
         </div>
       </header>
@@ -182,7 +182,10 @@
     <aside class="drawer">
       <div class="modal-header">
         <h3>Notifications</h3>
-        <button type="button" id="drawer-close" class="icon-btn" aria-label="Close notifications">✕</button>
+        <div class="drawer-actions">
+          <button type="button" id="drawer-clear-all" class="btn btn-ghost btn-xs">Clear All</button>
+          <button type="button" id="drawer-close" class="icon-btn" aria-label="Close notifications">✕</button>
+        </div>
       </div>
       <div id="drawer-body" class="drawer-body"></div>
     </aside>
@@ -191,6 +194,6 @@
   <!-- TOASTS -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=23"></script>
 </body>
 </html>

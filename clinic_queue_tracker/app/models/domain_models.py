@@ -96,6 +96,22 @@ class DoctorSchedule(Base):
     is_working_day: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
 
+class DoctorScheduleOverride(Base):
+    """Date-specific shift override taking precedence over the recurring weekly DoctorSchedule."""
+
+    __tablename__ = "doctor_schedule_overrides"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=generate_uuid)
+    doctor_id: Mapped[str] = mapped_column(String(36), ForeignKey("doctors.id"), nullable=False, index=True)
+    branch_id: Mapped[str] = mapped_column(String(36), ForeignKey("branches.id"), nullable=False, index=True)
+    override_date: Mapped[str] = mapped_column(String(10), nullable=False, index=True)  # YYYY-MM-DD
+    start_time: Mapped[str | None] = mapped_column(String(5), nullable=True)  # HH:MM (None if day off)
+    end_time: Mapped[str | None] = mapped_column(String(5), nullable=True)    # HH:MM
+    is_working_day: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    reason: Mapped[str] = mapped_column(String(255), default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, nullable=False)
+
+
 class DoctorLeaveBreak(Base):
     __tablename__ = "doctor_leaves_breaks"
 

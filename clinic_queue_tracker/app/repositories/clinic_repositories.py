@@ -13,6 +13,7 @@ from app.models.domain_models import (
     Doctor,
     DoctorLeaveBreak,
     DoctorSchedule,
+    DoctorScheduleOverride,
     FollowUpRecommendation,
     NotificationRecord,
     Patient,
@@ -232,6 +233,28 @@ class DoctorRepository:
         )
         return list(self.db.execute(stmt).scalars().all())
 
+    def save_schedule_override(self, override: DoctorScheduleOverride) -> DoctorScheduleOverride:
+        self.db.add(override)
+        self.db.flush()
+        return override
+
+    def get_schedule_overrides(
+        self,
+        doctor_id: str,
+        override_date: str | None = None,
+        branch_id: str | None = None,
+    ) -> list[DoctorScheduleOverride]:
+        stmt = select(DoctorScheduleOverride).where(DoctorScheduleOverride.doctor_id == doctor_id)
+        if override_date is not None:
+            stmt = stmt.where(DoctorScheduleOverride.override_date == override_date)
+        if branch_id is not None:
+            stmt = stmt.where(DoctorScheduleOverride.branch_id == branch_id)
+        rows = list(self.db.execute(stmt).scalars().all())
+        return custom_sort_by_key(rows, lambda o: o.override_date, descending=False)
+
+    def get_schedule_override_by_id(self, override_id: str) -> DoctorScheduleOverride | None:
+        return self.db.get(DoctorScheduleOverride, override_id)
+
 
 class AppointmentRepository:
     def __init__(self, db: Session) -> None:
@@ -295,6 +318,17 @@ class AppointmentRepository:
 
     def list_by_date(self, appointment_date: str, branch_id: str | None = None) -> list[Appointment]:
         stmt = select(Appointment).where(Appointment.appointment_date == appointment_date)
+        if branch_id is not None:
+            stmt = stmt.where(Appointment.branch_id == branch_id)
+        return list(self.db.execute(stmt).scalars().all())
+
+    def list_by_date_range(
+        self, start_date: str, end_date: str, branch_id: str | None = None
+    ) -> list[Appointment]:
+        stmt = select(Appointment).where(
+            Appointment.appointment_date >= start_date,
+            Appointment.appointment_date <= end_date,
+        )
         if branch_id is not None:
             stmt = stmt.where(Appointment.branch_id == branch_id)
         return list(self.db.execute(stmt).scalars().all())
@@ -447,16 +481,43 @@ class NotificationRepository:
         self.db.flush()
         return rec
 
+    def get_by_id(self, notification_id: str) -> NotificationRecord | None:
+        return self.db.get(NotificationRecord, notification_id)
+
+    def _belongs_to_user(
+        self, row: NotificationRecord, user_id: str, patient_id: str | None
+    ) -> bool:
+        return row.user_id == user_id or (patient_id is not None and row.patient_id == patient_id)
+
     def list_for_user(self, user_id: str, patient_id: str | None = None) -> list[NotificationRecord]:
         all_rows = list(self.db.execute(select(NotificationRecord)).scalars().all())
         matches: list[NotificationRecord] = []
         idx = 0
         while idx < len(all_rows):
             row = all_rows[idx]
-            if row.user_id == user_id or (patient_id is not None and row.patient_id == patient_id):
+            if self._belongs_to_user(row, user_id, patient_id):
                 matches.append(row)
             idx = idx + 1
         return custom_sort_by_key(matches, lambda n: n.created_at, descending=True)
+
+    def delete_for_user(
+        self, notification_id: str, user_id: str, patient_id: str | None = None
+    ) -> bool:
+        row = self.get_by_id(notification_id)
+        if row is None or not self._belongs_to_user(row, user_id, patient_id):
+            return False
+        self.db.delete(row)
+        self.db.flush()
+        return True
+
+    def clear_for_user(self, user_id: str, patient_id: str | None = None) -> int:
+        rows = self.list_for_user(user_id, patient_id=patient_id)
+        idx = 0
+        while idx < len(rows):
+            self.db.delete(rows[idx])
+            idx = idx + 1
+        self.db.flush()
+        return len(rows)
 
 
 class AuditLogRepository:

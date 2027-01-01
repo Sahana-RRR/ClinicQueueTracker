@@ -34,6 +34,7 @@ class Settings:
         self.smtp_username: str = os.environ.get("SMTP_USERNAME", "")
         self.smtp_password: str = os.environ.get("SMTP_PASSWORD", "")
         self.smtp_from_email: str = os.environ.get("SMTP_FROM_EMAIL", "noreply@clinictracker.local")
+        self.auto_no_show_sweep_seconds: int = int(os.environ.get("AUTO_NO_SHOW_SWEEP_SECONDS", "60"))
 
     def _load_env_file(self, path: str) -> None:
         if not os.path.exists(path):

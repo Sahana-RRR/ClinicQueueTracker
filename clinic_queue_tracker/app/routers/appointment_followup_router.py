@@ -1,10 +1,12 @@
 """Endpoints for Appointments, Multi-Branch Transfer, and Follow-Up Management."""
 
-from fastapi import APIRouter, Depends, status
+from datetime import timedelta
+
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.dependencies import get_current_user, get_notification_service
+from app.dependencies import get_current_user, get_notification_service, require_roles
 from app.interfaces.notification_interface import INotificationService
 from app.models.domain_models import User
 from app.repositories.clinic_repositories import PatientRepository
@@ -21,7 +23,9 @@ from app.schemas.api_schemas import (
 )
 from app.services.appointment_service import AppointmentService
 from app.services.follow_up_service import FollowUpService
-from app.utils.exceptions import ForbiddenError
+from app.utils.constants import STAFF_LIST
+from app.utils.exceptions import BadRequestError, ForbiddenError
+from app.utils.time_utils import clinic_now_naive, parse_iso_date
 
 router = APIRouter(prefix="/api", tags=["Appointments & Follow-Ups"])
 
@@ -45,6 +49,51 @@ def book_appointment(
         "status": appt.status,
         "bookingType": appt.booking_type,
     }
+
+
+@router.get("/appointments")
+def list_day_appointments(
+    date: str | None = Query(default=None),
+    branch_id: str | None = Query(default=None, alias="branchId"),
+    doctor_id: str | None = Query(default=None, alias="doctorId"),
+    db: Session = Depends(get_db),
+    _staff: User = Depends(require_roles(STAFF_LIST)),
+    notifier: INotificationService = Depends(get_notification_service),
+):
+    target_date = date if date is not None and len(date) > 0 else clinic_now_naive().strftime("%Y-%m-%d")
+    try:
+        parse_iso_date(target_date)
+    except ValueError as exc:
+        raise BadRequestError(str(exc), "INVALID_DATE_FORMAT") from exc
+    return AppointmentService(db, notifier).list_appointments_for_day(
+        appointment_date=target_date,
+        branch_id=branch_id,
+        doctor_id=doctor_id,
+    )
+
+
+@router.get("/appointments/upcoming")
+def list_upcoming_appointments(
+    start_date: str | None = Query(default=None, alias="startDate"),
+    days: int = Query(default=7, ge=1, le=31),
+    branch_id: str | None = Query(default=None, alias="branchId"),
+    doctor_id: str | None = Query(default=None, alias="doctorId"),
+    db: Session = Depends(get_db),
+    _staff: User = Depends(require_roles(STAFF_LIST)),
+    notifier: INotificationService = Depends(get_notification_service),
+):
+    default_start = (clinic_now_naive().date() + timedelta(days=1)).isoformat()
+    resolved_start = start_date if start_date is not None and len(start_date) > 0 else default_start
+    try:
+        parse_iso_date(resolved_start)
+    except ValueError as exc:
+        raise BadRequestError(str(exc), "INVALID_DATE_FORMAT") from exc
+    return AppointmentService(db, notifier).list_upcoming_appointments(
+        start_date=resolved_start,
+        days=days,
+        branch_id=branch_id,
+        doctor_id=doctor_id,
+    )
 
 
 @router.get("/appointments/{appointment_id}")

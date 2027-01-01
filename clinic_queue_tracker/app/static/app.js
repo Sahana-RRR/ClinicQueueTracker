@@ -241,8 +241,17 @@ async function loadDirectory() {
   }
 }
 
+function roleHasNotifications() {
+  return Boolean(state.user && (state.user.role === "PATIENT" || state.user.role === "DOCTOR"));
+}
+
 async function loadNotifications() {
-  if (!state.token) return;
+  if (!state.token || !roleHasNotifications()) {
+    state.notifications = [];
+    const badge = document.getElementById("notif-count");
+    if (badge) badge.textContent = "0";
+    return;
+  }
   try {
     state.notifications = await api("/api/notifications/me");
     document.getElementById("notif-count").textContent = String(state.notifications.length);
@@ -251,8 +260,16 @@ async function loadNotifications() {
   }
 }
 
+function updateNotifCountBadge() {
+  const badge = document.getElementById("notif-count");
+  if (badge) badge.textContent = String(state.notifications.length);
+  const clearBtn = document.getElementById("drawer-clear-all");
+  if (clearBtn) clearBtn.disabled = state.notifications.length === 0;
+}
+
 function renderNotificationsDrawer() {
   const body = document.getElementById("drawer-body");
+  updateNotifCountBadge();
   if (!state.notifications.length) {
     body.innerHTML = `<div class="empty-state">No notifications yet.</div>`;
     return;
@@ -260,19 +277,36 @@ function renderNotificationsDrawer() {
   body.innerHTML = state.notifications
     .map(
       (n) => `
-      <div class="notif-item">
+      <div class="notif-item" data-notif-id="${esc(n.notificationId)}">
         <div class="notif-meta">
           <strong>${esc(n.type.replaceAll("_", " "))}</strong>
-          ${statusPill(n.deliveryStatus)}
+          <div class="notif-actions">
+            ${statusPill(n.deliveryStatus)}
+            <button type="button" class="notif-dismiss" data-dismiss-notif="${esc(n.notificationId)}" title="Remove notification" aria-label="Remove notification">✕</button>
+          </div>
         </div>
         <p>${esc(n.message)}</p>
-        <div class="notif-meta">
-          <span>${esc(n.channel)}</span>
+        <div class="notif-meta" style="justify-content:flex-end;">
           <span>${esc(formatDateTime(n.createdAt))}</span>
         </div>
       </div>`
     )
     .join("");
+
+  body.querySelectorAll("[data-dismiss-notif]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.dataset.dismissNotif;
+      btn.disabled = true;
+      try {
+        await api(`/api/notifications/me/${encodeURIComponent(id)}`, { method: "DELETE" });
+        state.notifications = state.notifications.filter((n) => n.notificationId !== id);
+        renderNotificationsDrawer();
+      } catch (err) {
+        btn.disabled = false;
+        showToast(err.message, "error");
+      }
+    });
+  });
 }
 
 function branchOptionsHtml(selectedId = "", includeAll = false, activeOnly = false) {
@@ -317,6 +351,11 @@ function showAppView() {
   document.getElementById("user-name").textContent = u.name;
   document.getElementById("user-email").textContent = u.email;
   document.getElementById("user-avatar").textContent = (u.name || "U").slice(0, 1).toUpperCase();
+  const notifBtn = document.getElementById("notif-btn");
+  if (notifBtn) {
+    notifBtn.classList.toggle("hidden", !roleHasNotifications());
+  }
+  if (!roleHasNotifications()) closeDrawer();
 
   renderNav();
 }
@@ -477,12 +516,11 @@ async function renderPatientOverview(container) {
       ${
         upcoming.length
           ? `<div class="table-wrap"><table>
-              <thead><tr><th>Code</th><th>Doctor</th><th>Branch</th><th>Date &amp; Time</th><th>Status</th></tr></thead>
+              <thead><tr><th>Doctor</th><th>Branch</th><th>Date &amp; Time</th><th>Status</th></tr></thead>
               <tbody>${upcoming
                 .slice(0, 6)
                 .map(
                   (a) => `<tr>
-                    <td class="mono">${esc(a.appointmentCode)}</td>
                     <td>${esc(doctorName(a.doctorId))}</td>
                     <td>${esc(branchName(a.branchId))}</td>
                     <td>${esc(a.date)} · ${esc(a.time)}</td>
@@ -522,7 +560,7 @@ async function renderPatientBook(container) {
         </div>
         <div class="field">
           <label for="book-date">Appointment Date</label>
-          <input id="book-date" type="date" value="${esc(state.selectedDate)}" />
+          <input id="book-date" type="date" min="${esc(todayIso())}" value="${esc(state.selectedDate)}" />
         </div>
       </div>
       <div id="book-error" class="alert alert-error hidden"></div>
@@ -582,7 +620,10 @@ async function renderPatientBook(container) {
         `/api/doctors/${encodeURIComponent(doctorId)}/slots?branchId=${encodeURIComponent(branchId)}&date=${encodeURIComponent(dt)}`
       );
       if (!data.availableSlots.length) {
-        slotGrid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">No open slots on ${esc(dt)} at this branch. Try another date or branch.</div>`;
+        const msg =
+          data.reason ||
+          `No open slots on ${dt} at this branch. Please choose another date.`;
+        slotGrid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">${esc(msg)}</div>`;
         return;
       }
       slotGrid.innerHTML = data.availableSlots
@@ -648,13 +689,12 @@ async function renderPatientAppointments(container) {
       ${
         history.appointments.length
           ? `<div class="table-wrap"><table>
-              <thead><tr><th>Code</th><th>Doctor</th><th>Branch</th><th>Date &amp; Time</th><th>Type</th><th>Status</th><th>Actions</th></tr></thead>
+              <thead><tr><th>Doctor</th><th>Branch</th><th>Date &amp; Time</th><th>Booking Type</th><th>Status</th><th>Actions</th></tr></thead>
               <tbody>${history.appointments
                 .map((a) => {
                   const canManage = ["SCHEDULED", "REQUIRES_REASSIGNMENT"].includes(a.status);
                   const inQueue = a.status === "WAITING" || a.status === "IN_CONSULTATION";
                   return `<tr>
-                    <td class="mono">${esc(a.appointmentCode)}</td>
                     <td>${esc(doctorName(a.doctorId))}</td>
                     <td>${esc(branchName(a.branchId))}</td>
                     <td>${esc(a.date)} · ${esc(a.time)}</td>
@@ -735,7 +775,7 @@ async function renderPatientAppointments(container) {
 
   container.querySelectorAll("[data-resched]").forEach((btn) => {
     btn.addEventListener("click", () =>
-      openRescheduleModal(btn.dataset.resched, btn.dataset.branch, btn.dataset.date)
+      openRescheduleModal(btn.dataset.resched, btn.dataset.branch, btn.dataset.date, btn.dataset.doc)
     );
   });
 
@@ -744,29 +784,125 @@ async function renderPatientAppointments(container) {
   });
 }
 
-function openRescheduleModal(apptId, branchId, curDate) {
+function openRescheduleModal(apptId, branchId, curDate, curDoctorId) {
+  const curDoc = state.doctors.find((d) => d.doctorId === curDoctorId);
+  const dept = curDoc ? curDoc.specialization : "";
+  const initialDate = curDate && curDate >= todayIso() ? curDate : todayIso();
   openModal(
     "Reschedule Appointment",
     `<form id="resched-form" class="stack-md">
-      <div class="field"><label>Branch</label><select name="branch_id">${branchOptionsHtml(branchId, false, true)}</select></div>
-      <div class="form-row">
-        <div class="field"><label>New Date</label><input name="appointment_date" type="date" value="${esc(curDate || tomorrowIso())}" required /></div>
-        <div class="field"><label>New Time (HH:MM)</label><input name="appointment_time" type="time" value="10:00" required /></div>
+      <div class="field"><label>Branch</label><select name="branch_id" id="resched-branch">${branchOptionsHtml(branchId, false, true)}</select></div>
+      <div class="field">
+        <label>Doctor${dept ? ` (${esc(dept)})` : ""}</label>
+        <select name="doctor_id" id="resched-doctor" required><option value="">Loading available doctors...</option></select>
       </div>
+      <p id="resched-doc-hint" class="muted" style="margin:0;font-size:12px;">Showing available doctors from the same department${dept ? ` (${esc(dept)})` : ""}.</p>
+      <div class="field"><label>New Date</label><input name="appointment_date" id="resched-date" type="date" min="${esc(todayIso())}" value="${esc(initialDate)}" required /></div>
+      <div class="field">
+        <label>Available Time Slots</label>
+        <div id="resched-slot-grid" class="slot-grid"><div class="empty-state" style="grid-column:1/-1;">Loading slots...</div></div>
+      </div>
+      <p id="resched-slot-summary" class="muted" style="margin:0;font-size:12px;">No slot selected</p>
       <div id="resched-err" class="alert alert-error hidden"></div>
-      <button type="submit" class="btn btn-primary">Save New Slot</button>
+      <button type="submit" class="btn btn-primary" id="resched-submit" disabled>Save New Slot</button>
     </form>`,
     (body) => {
+      const branchSel = body.querySelector("#resched-branch");
+      const docSel = body.querySelector("#resched-doctor");
+      const dateInp = body.querySelector("#resched-date");
+      const slotGrid = body.querySelector("#resched-slot-grid");
+      const slotSummary = body.querySelector("#resched-slot-summary");
+      const hint = body.querySelector("#resched-doc-hint");
+      const submitBtn = body.querySelector("#resched-submit");
+      let selectedTime = "";
+
+      async function loadRescheduleSlots() {
+        selectedTime = "";
+        submitBtn.disabled = true;
+        slotSummary.textContent = "No slot selected";
+        const selectedBranch = branchSel.value;
+        const selectedDoctor = docSel.value;
+        const selectedDate = dateInp.value;
+        if (!selectedBranch || !selectedDoctor || !selectedDate) {
+          slotGrid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Select branch, doctor, and date.</div>`;
+          return;
+        }
+        slotGrid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">Checking available slots...</div>`;
+        try {
+          const data = await api(
+            `/api/doctors/${encodeURIComponent(selectedDoctor)}/slots?branchId=${encodeURIComponent(selectedBranch)}&date=${encodeURIComponent(selectedDate)}`
+          );
+          if (!data.availableSlots.length) {
+            const msg = data.reason || `No open slots on ${selectedDate} at this branch.`;
+            slotGrid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">${esc(msg)}</div>`;
+            return;
+          }
+          slotGrid.innerHTML = data.availableSlots
+            .map((s) => `<button type="button" class="slot-btn" data-rslot="${esc(s)}">${esc(s)}</button>`)
+            .join("");
+          slotGrid.querySelectorAll("[data-rslot]").forEach((sBtn) => {
+            sBtn.addEventListener("click", () => {
+              slotGrid.querySelectorAll(".slot-btn").forEach((b) => b.classList.remove("selected"));
+              sBtn.classList.add("selected");
+              selectedTime = sBtn.dataset.rslot;
+              submitBtn.disabled = false;
+              slotSummary.textContent = `Selected: ${selectedDate} at ${selectedTime}`;
+            });
+          });
+        } catch (err) {
+          slotGrid.innerHTML = `<div class="alert alert-error" style="grid-column:1/-1;">${esc(err.message)}</div>`;
+        }
+      }
+
+      async function loadSameDeptDoctors() {
+        const selectedBranch = branchSel.value;
+        selectedTime = "";
+        submitBtn.disabled = true;
+        docSel.innerHTML = `<option value="">Loading available doctors...</option>`;
+        try {
+          const params = new URLSearchParams({ available: "true" });
+          if (dept) params.set("specialization", dept);
+          if (selectedBranch) params.set("branchId", selectedBranch);
+          const docs = await api(`/api/doctors?${params.toString()}`);
+          if (!docs.length) {
+            docSel.innerHTML = `<option value="">No available ${esc(dept || "department")} doctors at this branch</option>`;
+            hint.textContent = "Try selecting another branch.";
+            slotGrid.innerHTML = `<div class="empty-state" style="grid-column:1/-1;">No available doctors in ${esc(dept || "this department")} at this branch.</div>`;
+            submitBtn.disabled = true;
+            return;
+          }
+          docSel.innerHTML = docs
+            .map(
+              (d) =>
+                `<option value="${esc(d.doctorId)}" ${d.doctorId === curDoctorId ? "selected" : ""}>${esc(d.fullName)} — ${esc(d.specialization)}</option>`
+            )
+            .join("");
+          hint.textContent = `${docs.length} available doctor(s) in ${dept || "this department"} at ${branchName(selectedBranch)}.`;
+          await loadRescheduleSlots();
+        } catch (err) {
+          docSel.innerHTML = `<option value="">Failed to load doctors</option>`;
+          hint.textContent = err.message;
+          submitBtn.disabled = true;
+        }
+      }
+
+      branchSel.addEventListener("change", loadSameDeptDoctors);
+      docSel.addEventListener("change", loadRescheduleSlots);
+      dateInp.addEventListener("change", loadRescheduleSlots);
+      loadSameDeptDoctors();
+
       body.querySelector("#resched-form").addEventListener("submit", async (e) => {
         e.preventDefault();
+        if (!selectedTime) return;
         const fd = new FormData(e.target);
         try {
           await api(`/api/appointments/${apptId}/reschedule`, {
             method: "PATCH",
             body: {
               branch_id: fd.get("branch_id"),
+              doctor_id: fd.get("doctor_id"),
               appointment_date: fd.get("appointment_date"),
-              appointment_time: fd.get("appointment_time"),
+              appointment_time: selectedTime,
             },
           });
           closeModal();
@@ -879,7 +1015,7 @@ async function renderPatientFollowUps(container) {
           <div class="field"><label>Branch</label><select name="branch_id">${branchOptionsHtml(btn.dataset.branch, false, true)}</select></div>
           <div class="field"><label>Doctor (same specialization if switching)</label><select name="doctor_id">${doctorOptionsHtml(btn.dataset.doc)}</select></div>
           <div class="form-row">
-            <div class="field"><label>Date</label><input name="appointment_date" type="date" value="${esc(btn.dataset.date)}" required /></div>
+            <div class="field"><label>Date</label><input name="appointment_date" type="date" min="${esc(todayIso())}" value="${esc(btn.dataset.date)}" required /></div>
             <div class="field"><label>Time (HH:MM)</label><input name="appointment_time" type="time" value="10:00" required /></div>
           </div>
           <label class="checkbox-line">
@@ -983,18 +1119,74 @@ async function renderPatientSettings(container) {
 /* ===========================
    RECEPTIONIST VIEWS
    =========================== */
+function renderNoShowTable(rows) {
+  return `<div class="table-wrap"><table>
+    <thead><tr><th>Patient</th><th>Phone</th><th>Doctor</th><th>Date &amp; Time</th><th>Booking Type</th><th>Follow-Up</th></tr></thead>
+    <tbody>${rows
+      .map(
+        (r) => `<tr>
+          <td><strong>${esc(r.patientName)}</strong></td>
+          <td class="mono">${esc(r.patientPhone || "—")}</td>
+          <td>${esc(r.doctorName)}</td>
+          <td class="mono">${esc(r.appointmentDate)} · ${esc(r.appointmentTime)}</td>
+          <td>${esc(r.bookingType)}</td>
+          <td>${r.followUpMissed ? statusPill("MISSED") : `<span class="muted">—</span>`}</td>
+        </tr>`
+      )
+      .join("")}</tbody>
+  </table></div>`;
+}
+
+function showNoShowSweepModal(res) {
+  const newlyMarked = Array.isArray(res.markedNoShowDetails) ? res.markedNoShowDetails : [];
+  const alreadyToday = Array.isArray(res.existingNoShowToday) ? res.existingNoShowToday : [];
+  const hasAny = newlyMarked.length > 0 || alreadyToday.length > 0;
+  openModal(
+    "No-Show Sweep Results",
+    `<div class="stack-md">
+      <div class="alert ${hasAny ? "alert-warn" : "alert-info"}">
+        Checked <strong>${res.evaluatedCount}</strong> scheduled appointment(s) ·
+        <strong>${res.markedNoShowCount}</strong> newly marked NO_SHOW ·
+        <strong>${res.markedMissedFollowUpsCount}</strong> missed follow-up(s).
+      </div>
+      ${
+        newlyMarked.length
+          ? `<div class="stack-sm">
+              <h4>Newly Marked as No-Show (${newlyMarked.length})</h4>
+              ${renderNoShowTable(newlyMarked)}
+            </div>`
+          : ""
+      }
+      ${
+        alreadyToday.length
+          ? `<div class="stack-sm">
+              <h4>Already Marked No-Show Today (${alreadyToday.length})</h4>
+              ${renderNoShowTable(alreadyToday)}
+            </div>`
+          : ""
+      }
+      ${
+        !hasAny
+          ? `<div class="empty-state">No missed appointments found. Everyone scheduled so far is on time, checked in, or completed.</div>`
+          : ""
+      }
+    </div>`
+  );
+}
+
 async function renderReceptionQueue(container) {
   await loadDirectory();
   container.innerHTML = `
     <div class="card stack-md">
       <div class="filter-bar">
-        <div class="field" style="flex:1;min-width:240px;"><label>Branch</label><select id="rq-branch">${branchOptionsHtml(state.selectedBranchId)}</select></div>
-        <div class="field" style="flex:1;min-width:240px;"><label>Doctor</label><select id="rq-doctor">
+        <div class="field" style="flex:1;min-width:220px;"><label>Branch</label><select id="rq-branch">${branchOptionsHtml(state.selectedBranchId)}</select></div>
+        <div class="field" style="flex:1;min-width:220px;"><label>Doctor</label><select id="rq-doctor">
           <option value="">All doctors</option>
           ${state.doctors
             .map((d) => `<option value="${esc(d.doctorId)}">${esc(d.fullName)} — ${esc(d.specialization)}</option>`)
             .join("")}
         </select></div>
+        <div class="field" style="min-width:170px;"><label>Date</label><input id="rq-date" type="date" value="${esc(todayIso())}" /></div>
         <button type="button" class="btn btn-secondary" id="rq-load">Load Queue</button>
       </div>
       <div class="flex-wrap" style="border-top:1px solid var(--border);padding-top:12px;">
@@ -1004,77 +1196,132 @@ async function renderReceptionQueue(container) {
         <button type="button" class="btn btn-ghost" id="rq-sweep">No-Show Sweep</button>
       </div>
     </div>
+    <div id="rq-summary"></div>
     <div id="rq-cards" class="stack-md"></div>`;
 
   const branchSel = document.getElementById("rq-branch");
   const docSel = document.getElementById("rq-doctor");
+  const dateInp = document.getElementById("rq-date");
+  const rqSummary = document.getElementById("rq-summary");
   const rqCards = document.getElementById("rq-cards");
 
-  function renderQueueRows(queue) {
-    if (!queue.length) {
-      return `<div class="empty-state">No waiting or active patients in this doctor's queue.</div>`;
+  function renderDayRows(appts, selectedDate) {
+    if (!appts.length) {
+      return `<div class="empty-state">No appointments or waiting patients for this doctor on ${esc(selectedDate)}.</div>`;
     }
+    const isToday = selectedDate === todayIso();
     return `<div class="table-wrap"><table>
-      <thead><tr><th>Pos</th><th>Patient</th><th>Priority</th><th>Status</th><th>Est. Wait</th><th>Arrival</th><th>Actions</th></tr></thead>
-      <tbody>${queue
-        .map(
-          (q) => `<tr>
-            <td><strong>${q.queueStatus === "IN_CONSULTATION" ? "IN" : "#" + q.queuePosition}</strong></td>
-            <td class="mono">${esc(shortId(q.patientId))}</td>
-            <td>${statusPill(q.priorityLevel)}</td>
-            <td>${statusPill(q.queueStatus)}</td>
-            <td>${q.estimatedWaitMins} min</td>
-            <td>${esc(formatDateTime(q.arrivalTime))}</td>
-            <td>
-              ${
-                q.queueStatus === "WAITING"
-                  ? `<div class="flex-wrap">
-                      <button class="btn btn-secondary btn-xs" data-prio="${esc(q.queueEntryId)}" data-cur="${esc(q.priorityLevel)}">Priority</button>
-                      <button class="btn btn-danger btn-xs" data-leave="${esc(q.queueEntryId)}">Leave</button>
-                    </div>`
-                  : `<span class="muted">Protected</span>`
-              }
-            </td>
-          </tr>`
-        )
+      <thead><tr><th>Time</th><th>Patient</th><th>Booking Type</th><th>Queue</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody>${appts
+        .map((a) => {
+          const queueCell = a.queueEntryId
+            ? `<div class="stack-xs">
+                <span><strong>${a.queueStatus === "IN_CONSULTATION" ? "IN" : a.queuePosition ? "#" + a.queuePosition : "—"}</strong> ${a.priorityLevel ? statusPill(a.priorityLevel) : ""}</span>
+                <span class="muted">${a.queueStatus === "WAITING" ? `${a.estimatedWaitMins ?? 0} min wait` : esc(a.queueStatus || "")}</span>
+              </div>`
+            : `<span class="muted">—</span>`;
+          let actionsHtml = `<span class="muted">—</span>`;
+          if (a.queueStatus === "WAITING") {
+            actionsHtml = `<div class="flex-wrap">
+              <button class="btn btn-secondary btn-xs" data-prio="${esc(a.queueEntryId)}" data-cur="${esc(a.priorityLevel || "NORMAL")}">Priority</button>
+              <button class="btn btn-danger btn-xs" data-leave="${esc(a.queueEntryId)}">Leave</button>
+            </div>`;
+          } else if (a.queueStatus === "IN_CONSULTATION") {
+            actionsHtml = `<span class="muted">Protected</span>`;
+          } else if (a.queueStatus === "LEFT_QUEUE" && isToday) {
+            actionsHtml = (a.rejoinCount || 0) < 1
+              ? `<button class="btn btn-secondary btn-xs" data-rejoin="${esc(a.queueEntryId)}">Rejoin</button>`
+              : `<span class="muted">Rejoin used</span>`;
+          } else if (a.status === "SCHEDULED" && isToday) {
+            actionsHtml = `<button class="btn btn-primary btn-xs" data-checkin="${esc(a.appointmentId)}">Check In</button>`;
+          }
+          return `<tr>
+            <td class="mono"><strong>${esc(a.appointmentTime)}</strong></td>
+            <td><strong>${esc(a.patientName)}</strong>${a.patientPhone ? `<div class="muted mono">${esc(a.patientPhone)}</div>` : ""}</td>
+            <td>${esc(a.bookingType)}</td>
+            <td>${queueCell}</td>
+            <td>${statusPill(a.status)}</td>
+            <td>${actionsHtml}</td>
+          </tr>`;
+        })
         .join("")}</tbody>
     </table></div>`;
+  }
+
+  function renderSummaryStrip(allAppts, selectedDate) {
+    let scheduled = 0;
+    let activeQueue = 0;
+    let completed = 0;
+    let noShow = 0;
+    let cancelled = 0;
+    allAppts.forEach((a) => {
+      if (a.status === "SCHEDULED") scheduled += 1;
+      else if (a.queueStatus === "WAITING" || a.queueStatus === "IN_CONSULTATION" || a.status === "CHECKED_IN" || a.status === "WAITING" || a.status === "IN_CONSULTATION") activeQueue += 1;
+      else if (a.status === "COMPLETED") completed += 1;
+      else if (a.status === "NO_SHOW") noShow += 1;
+      else cancelled += 1;
+    });
+    const totalLabel = selectedDate === todayIso() ? "Total Today" : `Total (${selectedDate})`;
+    rqSummary.innerHTML = `<div class="kpi-grid kpi-grid-6">
+      <div class="kpi-card"><div class="kpi-label">${esc(totalLabel)}</div><div class="kpi-value">${allAppts.length}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Scheduled</div><div class="kpi-value">${scheduled}</div></div>
+      <div class="kpi-card"><div class="kpi-label">In Queue / Room</div><div class="kpi-value">${activeQueue}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Completed</div><div class="kpi-value">${completed}</div></div>
+      <div class="kpi-card"><div class="kpi-label">No-Show</div><div class="kpi-value">${noShow}</div></div>
+      <div class="kpi-card"><div class="kpi-label">Cancelled / Other</div><div class="kpi-value">${cancelled}</div></div>
+    </div>`;
   }
 
   async function loadQueue() {
     state.selectedBranchId = branchSel.value;
     const chosenDocId = docSel.value;
+    const selectedDate = dateInp.value || todayIso();
     const targetDocs = chosenDocId
       ? state.doctors.filter((d) => d.doctorId === chosenDocId)
       : state.doctors;
 
     if (!targetDocs.length) {
+      rqSummary.innerHTML = "";
       rqCards.innerHTML = `<div class="card"><div class="empty-state">No doctors found.</div></div>`;
       return;
     }
 
-    const queues = await Promise.all(
-      targetDocs.map((d) =>
-        api(
-          `/api/doctors/${encodeURIComponent(d.doctorId)}/queue?branchId=${encodeURIComponent(branchSel.value)}`
-        ).then((rows) => ({ doctor: d, rows }))
-      )
-    );
+    const qParams = new URLSearchParams({ date: selectedDate, branchId: branchSel.value });
+    if (chosenDocId) qParams.set("doctorId", chosenDocId);
+    const dayAppts = await api(`/api/appointments?${qParams.toString()}`);
 
-    rqCards.innerHTML = queues
-      .map(
-        ({ doctor, rows }) => `
+    renderSummaryStrip(dayAppts, selectedDate);
+
+    const byDoctor = new Map();
+    targetDocs.forEach((d) => byDoctor.set(d.doctorId, []));
+    dayAppts.forEach((a) => {
+      if (!byDoctor.has(a.doctorId)) byDoctor.set(a.doctorId, []);
+      byDoctor.get(a.doctorId).push(a);
+    });
+
+    rqCards.innerHTML = targetDocs
+      .map((doctor) => {
+        const rows = byDoctor.get(doctor.doctorId) || [];
+        const activeCount = rows.filter((r) => r.queueStatus === "WAITING" || r.queueStatus === "IN_CONSULTATION").length;
+        const noShowCount = rows.filter((r) => r.status === "NO_SHOW").length;
+        const subtitleParts = [
+          branchName(branchSel.value),
+          `${rows.length} appointment${rows.length === 1 ? "" : "s"}`,
+          `${activeCount} in queue`,
+        ];
+        if (noShowCount > 0) subtitleParts.push(`${noShowCount} no-show`);
+        return `
         <div class="card">
           <div class="card-header">
             <div>
               <h3>${esc(doctor.fullName)} · ${esc(doctor.specialization)}</h3>
-              <p class="muted">${esc(branchName(branchSel.value))} · ${rows.length} active</p>
+              <p class="muted">${esc(subtitleParts.join(" · "))}</p>
             </div>
             ${statusPill(doctor.availabilityStatus)}
           </div>
-          ${renderQueueRows(rows)}
-        </div>`
-      )
+          ${renderDayRows(rows, selectedDate)}
+        </div>`;
+      })
       .join("");
 
     rqCards.querySelectorAll("[data-prio]").forEach((b) =>
@@ -1083,10 +1330,38 @@ async function renderReceptionQueue(container) {
     rqCards.querySelectorAll("[data-leave]").forEach((b) =>
       b.addEventListener("click", () => openLeaveQueueModal(b.dataset.leave))
     );
+    rqCards.querySelectorAll("[data-rejoin]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        try {
+          const res = await api(`/api/queue/${encodeURIComponent(b.dataset.rejoin)}/rejoin`, {
+            method: "POST",
+          });
+          showToast(`Rejoined at position #${res.queuePosition} (${res.estimatedWaitMins}m wait).`, "success");
+          await loadQueue();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      })
+    );
+    rqCards.querySelectorAll("[data-checkin]").forEach((b) =>
+      b.addEventListener("click", async () => {
+        try {
+          const res = await api(`/api/appointments/${encodeURIComponent(b.dataset.checkin)}/check-in`, {
+            method: "POST",
+            body: { checkin_branch_id: branchSel.value },
+          });
+          showToast(`Checked in! Position #${res.queuePosition}, est. wait ${res.estimatedWaitMins} min.`, "success");
+          await loadQueue();
+        } catch (err) {
+          showToast(err.message, "error");
+        }
+      })
+    );
   }
 
   branchSel.addEventListener("change", loadQueue);
   docSel.addEventListener("change", loadQueue);
+  dateInp.addEventListener("change", loadQueue);
   document.getElementById("rq-load").addEventListener("click", loadQueue);
   document.getElementById("rq-walkin").addEventListener("click", () => openWalkInModal(branchSel.value, docSel.value || state.doctors[0]?.doctorId || ""));
   document.getElementById("rq-emergency").addEventListener("click", () => openEmergencyModal(branchSel.value, docSel.value || state.doctors[0]?.doctorId || ""));
@@ -1097,7 +1372,8 @@ async function renderReceptionQueue(container) {
         method: "POST",
         body: { branch_id: branchSel.value },
       });
-      showToast(`Sweep done: ${res.markedNoShowCount} NO_SHOW, ${res.markedMissedFollowUpsCount} MISSED follow-ups.`, "success");
+      await loadQueue();
+      showNoShowSweepModal(res);
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -1154,18 +1430,109 @@ function openEmergencyModal(branchId, doctorId) {
       <div class="alert alert-warn">Active consultations are never interrupted. Emergency enters position #1 of WAITING and auto-releases other branch bookings.</div>
       <div class="field"><label>Patient ID</label><input name="patient_id" placeholder="Paste Patient ID" required /></div>
       <div class="form-row">
-        <div class="field"><label>Branch</label><select name="branch_id">${branchOptionsHtml(branchId, false, true)}</select></div>
-        <div class="field"><label>Doctor</label><select name="doctor_id">${doctorOptionsHtml(doctorId)}</select></div>
+        <div class="field"><label>Branch</label><select name="branch_id" id="emg-branch">${branchOptionsHtml(branchId, false, true)}</select></div>
+        <div class="field"><label>Available Doctor</label><select name="doctor_id" id="emg-doctor" required><option value="">Loading available doctors...</option></select></div>
       </div>
+      <p id="emg-doc-hint" class="muted" style="margin:0;font-size:12px;">Showing only active, AVAILABLE doctors with free slots today at the selected branch.</p>
       <div class="form-row">
         <div class="field"><label>Priority</label><select name="priority_level"><option value="EMERGENCY">EMERGENCY</option><option value="HIGH">HIGH</option></select></div>
-        <div class="field"><label>Confirming Clinical Staff User ID ${isRecep ? "(required)" : "(optional)"}</label><input name="confirmed_by_staff_id" placeholder="DOCTOR/ADMIN User ID" ${isRecep ? "required" : ""} /></div>
+        ${
+          isRecep
+            ? `<div class="field"><label>Confirmed By (Doctor / Admin)</label><select name="confirmed_by_staff_id" id="emg-confirmer" required><option value="">Loading staff...</option></select></div>`
+            : `<div class="field"><label>Confirmed By</label><input value="${esc(state.user.name || state.user.role)} (you)" disabled /></div>`
+        }
       </div>
       <div class="field"><label>Reason</label><input name="reason" placeholder="Acute chest pain" required /></div>
       <div id="emg-err" class="alert alert-error hidden"></div>
-      <button type="submit" class="btn btn-danger">Insert Emergency</button>
+      <button type="submit" class="btn btn-danger" id="emg-submit">Insert Emergency</button>
     </form>`,
     (body) => {
+      const branchSel = body.querySelector("#emg-branch");
+      const docSel = body.querySelector("#emg-doctor");
+      const hint = body.querySelector("#emg-doc-hint");
+      const submitBtn = body.querySelector("#emg-submit");
+      const confirmerSel = body.querySelector("#emg-confirmer");
+
+      if (confirmerSel) {
+        api("/api/auth/clinical-confirmers")
+          .then((staff) => {
+            if (!staff.length) {
+              confirmerSel.innerHTML = `<option value="">No active DOCTOR/ADMIN found</option>`;
+              return;
+            }
+            confirmerSel.innerHTML = staff
+              .map(
+                (s) =>
+                  `<option value="${esc(s.userId)}">${esc(s.name)} (${esc(s.role)})</option>`
+              )
+              .join("");
+          })
+          .catch(() => {
+            confirmerSel.innerHTML = `<option value="">Failed to load staff</option>`;
+          });
+      }
+
+      async function refreshEmergencyDoctors(preferredDocId = "") {
+        const selectedBranch = branchSel.value;
+        docSel.innerHTML = `<option value="">Checking availability...</option>`;
+        submitBtn.disabled = true;
+        if (!selectedBranch) {
+          docSel.innerHTML = `<option value="">Select a branch first</option>`;
+          return;
+        }
+        try {
+          const today = todayIso();
+          const now = new Date();
+          const nowMins = now.getHours() * 60 + now.getMinutes();
+          const docs = await api(
+            `/api/doctors?available=true&branchId=${encodeURIComponent(selectedBranch)}`
+          );
+          const checks = await Promise.all(
+            docs.map(async (d) => {
+              const slotRes = await api(
+                `/api/doctors/${encodeURIComponent(d.doctorId)}/slots?branchId=${encodeURIComponent(selectedBranch)}&date=${encodeURIComponent(today)}&forEmergency=true`
+              );
+              const slots = Array.isArray(slotRes.availableSlots) ? slotRes.availableSlots : [];
+              const duration = Number(d.consultationDurationMins) || 15;
+              const freeNow = slots.some((s) => {
+                const [hh, mm] = s.split(":").map(Number);
+                const start = hh * 60 + mm;
+                return nowMins >= start && nowMins < start + duration;
+              });
+              const nextSlot = slots.find((s) => {
+                const [hh, mm] = s.split(":").map(Number);
+                return hh * 60 + mm >= nowMins;
+              });
+              return { doc: d, slots, freeNow, nextSlot };
+            })
+          );
+          const eligible = checks.filter((c) => c.slots.length > 0 && (c.freeNow || Boolean(c.nextSlot)));
+          if (!eligible.length) {
+            docSel.innerHTML = `<option value="">No available doctors with free slots today</option>`;
+            hint.textContent = "All doctors at this branch are busy, on leave, unavailable, or have no free slots left today. Try another branch.";
+            submitBtn.disabled = true;
+            return;
+          }
+          eligible.sort((a, b) => Number(b.freeNow) - Number(a.freeNow));
+          docSel.innerHTML = eligible
+            .map((item) => {
+              const tag = item.freeNow ? "Free now" : `Next free: ${item.nextSlot}`;
+              const sel = item.doc.doctorId === preferredDocId ? "selected" : "";
+              return `<option value="${esc(item.doc.doctorId)}" ${sel}>${esc(item.doc.fullName)} — ${esc(item.doc.specialization)} (${esc(tag)})</option>`;
+            })
+            .join("");
+          hint.textContent = `${eligible.length} available doctor(s) with free slots today at ${branchName(selectedBranch)}.`;
+          submitBtn.disabled = false;
+        } catch (err) {
+          docSel.innerHTML = `<option value="">Failed to load doctors</option>`;
+          hint.textContent = err.message;
+          submitBtn.disabled = true;
+        }
+      }
+
+      branchSel.addEventListener("change", () => refreshEmergencyDoctors(""));
+      refreshEmergencyDoctors(doctorId || "");
+
       body.querySelector("#emg-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
@@ -1177,7 +1544,7 @@ function openEmergencyModal(branchId, doctorId) {
               doctor_id: fd.get("doctor_id"),
               branch_id: fd.get("branch_id"),
               priority_level: fd.get("priority_level"),
-              confirmed_by_staff_id: fd.get("confirmed_by_staff_id").trim() || null,
+              confirmed_by_staff_id: confirmerSel ? confirmerSel.value || null : null,
               reason: fd.get("reason"),
             },
           });
@@ -1202,12 +1569,34 @@ function openPriorityModal(queueEntryId, current) {
       <div class="field"><label>Priority Level</label><select name="priority_level">
         ${["EMERGENCY", "HIGH", "NORMAL", "WALK_IN"].map((p) => `<option value="${p}" ${p === current ? "selected" : ""}>${p}</option>`).join("")}
       </select></div>
-      ${isRecep ? `<div class="field"><label>Confirming Staff User ID (for EMERGENCY)</label><input name="confirmed_by_staff_id" placeholder="DOCTOR/ADMIN User ID" /></div>` : ""}
+      ${isRecep ? `<div class="field"><label>Confirmed By (for EMERGENCY)</label><select name="confirmed_by_staff_id" id="prio-confirmer"><option value="">Loading staff...</option></select></div>` : ""}
       <div class="field"><label>Audit Reason (min 3 chars)</label><input name="reason" minlength="3" required /></div>
       <div id="prio-err" class="alert alert-error hidden"></div>
       <button type="submit" class="btn btn-primary">Update Priority</button>
     </form>`,
     (body) => {
+      const prioLevelSel = body.querySelector("select[name='priority_level']");
+      const prioConfSel = body.querySelector("#prio-confirmer");
+      function syncEmergencyReq() {
+        if (prioConfSel && prioLevelSel) {
+          prioConfSel.required = prioLevelSel.value === "EMERGENCY";
+        }
+      }
+      if (prioLevelSel) {
+        prioLevelSel.addEventListener("change", syncEmergencyReq);
+      }
+      syncEmergencyReq();
+      if (prioConfSel) {
+        api("/api/auth/clinical-confirmers")
+          .then((staff) => {
+            prioConfSel.innerHTML = staff
+              .map((s) => `<option value="${esc(s.userId)}">${esc(s.name)} (${esc(s.role)})</option>`)
+              .join("");
+          })
+          .catch(() => {
+            prioConfSel.innerHTML = `<option value="">Failed to load staff</option>`;
+          });
+      }
       body.querySelector("#prio-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const fd = new FormData(e.target);
@@ -1300,21 +1689,13 @@ async function renderReceptionCheckIn(container) {
             <div class="field"><label>Doctor</label><select name="doctor_id">${doctorOptionsHtml(state.selectedDoctorId)}</select></div>
           </div>
           <div class="form-row">
-            <div class="field"><label>Date</label><input name="appointment_date" type="date" value="${esc(tomorrowIso())}" required /></div>
+            <div class="field"><label>Date</label><input name="appointment_date" type="date" min="${esc(todayIso())}" value="${esc(tomorrowIso())}" required /></div>
             <div class="field"><label>Time (HH:MM)</label><input name="appointment_time" type="time" value="10:00" required /></div>
           </div>
           <div id="rb-result"></div>
           <button type="submit" class="btn btn-primary">Create Booking</button>
         </form>
       </div>
-    </div>
-
-    <div class="card">
-      <div class="card-header"><h3>Rejoin Patient Who Left Queue</h3></div>
-      <form id="rj-form" class="filter-bar">
-        <div class="field" style="flex:1;"><label>Queue Entry ID</label><input name="queue_entry_id" placeholder="Paste Queue Entry ID (same-day only, max once)" required /></div>
-        <button type="submit" class="btn btn-secondary">Process Rejoin</button>
-      </form>
     </div>`;
 
   document.getElementById("ci-form").addEventListener("submit", async (e) => {
@@ -1370,19 +1751,6 @@ async function renderReceptionCheckIn(container) {
       showToast(`Booked ${res.appointmentCode}!`, "success");
     } catch (err) {
       box.innerHTML = `<div class="alert alert-error">${esc(err.message)}</div>`;
-    }
-  });
-
-  document.getElementById("rj-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const fd = new FormData(e.target);
-    try {
-      const res = await api(`/api/queue/${encodeURIComponent(fd.get("queue_entry_id").trim())}/rejoin`, {
-        method: "POST",
-      });
-      showToast(`Rejoined at position #${res.queuePosition} (${res.estimatedWaitMins}m wait).`, "success");
-    } catch (err) {
-      showToast(err.message, "error");
     }
   });
 }
@@ -1578,8 +1946,9 @@ async function renderDoctorQueue(container) {
       <div class="card highlight stack-md">
         <div class="flex-between">
           <div>
-            <p class="muted">Active Consultation · ${esc(shortId(c.consultationId))}</p>
-            <h3>Patient ${esc(shortId(c.patientId))} · ${statusPill(c.status)}</h3>
+            <p class="muted">Active Consultation</p>
+            <h3>${esc(c.patientName || "Patient")} ${c.patientAge !== null && c.patientAge !== undefined ? `<span class="muted" style="font-weight:400;font-size:14px;">(${esc(c.patientAge)} yrs)</span>` : ""} · ${statusPill(c.status)}</h3>
+            ${c.patientPhone ? `<p class="muted mono" style="font-size:12px;">${esc(c.patientPhone)}</p>` : ""}
           </div>
           <div class="flex-wrap">
             <button class="btn btn-amber btn-sm" id="ac-delay">Record Delay</button>
@@ -1674,6 +2043,14 @@ async function renderDoctorQueue(container) {
     const queue = await api(
       `/api/doctors/${encodeURIComponent(docId)}/queue?branchId=${encodeURIComponent(branchSel.value)}`
     );
+    if (state.activeConsultation && !state.activeConsultation.patientName) {
+      const match = queue.find((q) => q.patientId === state.activeConsultation.patientId);
+      if (match && match.patientName) {
+        state.activeConsultation.patientName = match.patientName;
+        state.activeConsultation.patientPhone = match.patientPhone || "";
+        renderActiveConsultation();
+      }
+    }
     if (!queue.length) {
       listBox.innerHTML = `<div class="empty-state">No patients currently waiting at ${esc(branchName(branchSel.value))}.</div>`;
       return;
@@ -1684,7 +2061,7 @@ async function renderDoctorQueue(container) {
         .map(
           (q) => `<tr>
             <td><strong>${q.queueStatus === "IN_CONSULTATION" ? "IN" : "#" + q.queuePosition}</strong></td>
-            <td class="mono">${esc(shortId(q.patientId))}</td>
+            <td><strong>${esc(q.patientName || "Unknown Patient")}</strong>${q.patientPhone ? `<div class="muted mono">${esc(q.patientPhone)}</div>` : ""}</td>
             <td>${statusPill(q.priorityLevel)}</td>
             <td>${statusPill(q.queueStatus)}</td>
             <td>${q.estimatedWaitMins} min</td>
@@ -1770,7 +2147,7 @@ function openRecommendFollowUpModal(consultationId, defaultBranchId) {
     `<form id="recfu-form" class="stack-md">
       <p class="muted">Optional: skip if no follow-up is needed, or refer to another specialty/branch.</p>
       <div class="form-row">
-        <div class="field"><label>Recommended Date</label><input name="recommended_date" type="date" value="${esc(tomorrowIso())}" required /></div>
+        <div class="field"><label>Recommended Date</label><input name="recommended_date" type="date" min="${esc(todayIso())}" value="${esc(tomorrowIso())}" required /></div>
         <div class="field"><label>Preferred Branch</label><select name="preferred_branch_id">${branchOptionsHtml(defaultBranchId)}</select></div>
       </div>
       <div class="form-row">
@@ -1816,6 +2193,7 @@ async function renderDoctorAvailability(container) {
   await loadDirectory();
   const docId = state.user.doctorId || state.selectedDoctorId;
   const doc = state.doctors.find((d) => d.doctorId === docId);
+  const dayNames = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
   container.innerHTML = `
     <div class="grid-2">
@@ -1838,7 +2216,7 @@ async function renderDoctorAvailability(container) {
         <div class="card-header"><h3>Add Leave / Break</h3></div>
         <form id="db-form" class="stack-md">
           <div class="form-row">
-            <div class="field"><label>Date</label><input name="leave_date" type="date" value="${esc(tomorrowIso())}" required /></div>
+            <div class="field"><label>Date</label><input name="leave_date" type="date" min="${esc(todayIso())}" value="${esc(tomorrowIso())}" required /></div>
             <div class="field"><label>Branch (blank = all)</label><select name="branch_id">${branchOptionsHtml("", true)}</select></div>
           </div>
           <div class="form-row">
@@ -1849,7 +2227,141 @@ async function renderDoctorAvailability(container) {
           <button type="submit" class="btn btn-secondary">Add Break / Leave</button>
         </form>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="card-header">
+        <h3>My Configured Shifts</h3>
+        <select id="ds-day-filter" class="btn btn-secondary btn-sm" style="max-width:150px;text-align:left;">
+          <option value="">All days</option>
+          ${dayNames.map((d, i) => `<option value="${i}">${d}</option>`).join("")}
+        </select>
+      </div>
+      <div id="ds-list"><div class="empty-state">Loading shifts...</div></div>
+    </div>
+
+    <div class="grid-2">
+      <div class="card">
+        <div class="card-header"><h3>One-Date Shift Override</h3></div>
+        <p class="muted" style="margin:0 0 8px 0;font-size:12px;">Change hours for a single specific date (e.g., only next Monday) without altering your recurring weekly schedule.</p>
+        <form id="do-form" class="stack-md">
+          <div class="form-row">
+            <div class="field"><label>Branch</label><select name="branch_id">${branchOptionsHtml(state.selectedBranchId, false, true)}</select></div>
+            <div class="field"><label>Specific Date</label><input name="override_date" type="date" min="${esc(todayIso())}" value="${esc(tomorrowIso())}" required /></div>
+          </div>
+          <div class="field"><label><input type="checkbox" name="is_working_day" id="do-working" checked style="width:auto;margin-right:6px;" /> Working on this date (uncheck for day off at this branch)</label></div>
+          <div class="form-row" id="do-time-row">
+            <div class="field"><label>Start Time</label><input name="start_time" id="do-start" type="time" required /></div>
+            <div class="field"><label>End Time</label><input name="end_time" id="do-end" type="time" required /></div>
+          </div>
+          <div class="field"><label>Reason (optional)</label><input name="reason" placeholder="e.g., Conference / special clinic" /></div>
+          <div id="do-err" class="alert alert-error hidden"></div>
+          <button type="submit" class="btn btn-primary">Save Date Override</button>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><h3>Saved Date Overrides</h3></div>
+        <div id="do-list"><div class="empty-state">Loading overrides...</div></div>
+      </div>
     </div>`;
+
+  let cachedShifts = [];
+  function renderShiftsTable() {
+    const listBox = document.getElementById("ds-list");
+    const dayFilter = document.getElementById("ds-day-filter").value;
+    const filtered = cachedShifts.filter(
+      (s) => s.isWorkingDay && (dayFilter === "" || String(s.dayOfWeek) === dayFilter)
+    );
+    if (!filtered.length) {
+      listBox.innerHTML = `<div class="empty-state">No shifts configured for this selection.</div>`;
+      return;
+    }
+    filtered.sort((a, b) => a.dayOfWeek - b.dayOfWeek || a.startTime.localeCompare(b.startTime) || branchName(a.branchId).localeCompare(branchName(b.branchId)));
+    listBox.innerHTML = `<table><thead><tr><th>Day</th><th>Branch</th><th>Shift</th></tr></thead><tbody>${filtered
+      .map(
+        (s) => `<tr><td><strong>${esc(dayNames[s.dayOfWeek] || s.dayOfWeek)}</strong></td><td>${esc(branchName(s.branchId))}</td><td>${esc(s.startTime)} &ndash; ${esc(s.endTime)}</td></tr>`
+      )
+      .join("")}</tbody></table>`;
+  }
+
+  async function loadShifts() {
+    const listBox = document.getElementById("ds-list");
+    try {
+      cachedShifts = await api(`/api/doctors/${encodeURIComponent(docId)}/schedules`);
+      renderShiftsTable();
+    } catch (err) {
+      listBox.innerHTML = `<div class="alert alert-error">${esc(err.message)}</div>`;
+    }
+  }
+  async function loadOverrides() {
+    const box = document.getElementById("do-list");
+    try {
+      const rows = await api(`/api/doctors/${encodeURIComponent(docId)}/schedule-overrides`);
+      if (!rows.length) {
+        box.innerHTML = `<div class="empty-state">No one-day overrides saved. Your recurring weekly schedule applies to all dates.</div>`;
+        return;
+      }
+      box.innerHTML = `<table><thead><tr><th>Date</th><th>Branch</th><th>Override</th><th>Action</th></tr></thead><tbody>${rows
+        .map(
+          (ov) => `<tr><td><strong>${esc(ov.overrideDate)}</strong></td><td>${esc(branchName(ov.branchId))}</td><td>${ov.isWorkingDay ? `${esc(ov.startTime)} &ndash; ${esc(ov.endTime)}` : `<span class="muted">Day off</span>`}</td><td><button type="button" class="btn btn-ghost btn-xs" data-del-ov="${esc(ov.overrideId)}">Remove</button></td></tr>`
+        )
+        .join("")}</tbody></table>`;
+      box.querySelectorAll("[data-del-ov]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          try {
+            await api(`/api/doctors/${encodeURIComponent(docId)}/schedule-overrides/${encodeURIComponent(btn.dataset.delOv)}`, {
+              method: "DELETE",
+            });
+            showToast("Override removed — reverted to weekly shift.", "success");
+            await loadOverrides();
+          } catch (err) {
+            showToast(err.message, "error");
+          }
+        });
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="alert alert-error">${esc(err.message)}</div>`;
+    }
+  }
+
+  document.getElementById("do-working").addEventListener("change", (ev) => {
+    const working = ev.target.checked;
+    document.getElementById("do-time-row").style.display = working ? "" : "none";
+    document.getElementById("do-start").required = working;
+    document.getElementById("do-end").required = working;
+  });
+
+  document.getElementById("do-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const errBox = document.getElementById("do-err");
+    errBox.classList.add("hidden");
+    const fd = new FormData(e.target);
+    const isWorking = document.getElementById("do-working").checked;
+    try {
+      const res = await api(`/api/doctors/${encodeURIComponent(docId)}/schedule-overrides`, {
+        method: "POST",
+        body: {
+          branch_id: fd.get("branch_id"),
+          override_date: fd.get("override_date"),
+          is_working_day: isWorking,
+          start_time: isWorking ? fd.get("start_time") : null,
+          end_time: isWorking ? fd.get("end_time") : null,
+          reason: fd.get("reason") || "",
+        },
+      });
+      const flaggedNote = res.flaggedAppointments > 0 ? ` Flagged ${res.flaggedAppointments} appointment(s) for reassignment.` : "";
+      showToast(`Override saved for ${res.overrideDate}!${flaggedNote}`, "success");
+      await loadOverrides();
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
+    }
+  });
+
+  document.getElementById("ds-day-filter").addEventListener("change", renderShiftsTable);
+  await loadShifts();
+  await loadOverrides();
 
   document.getElementById("da-form").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1935,7 +2447,7 @@ async function renderDoctorFollowUps(container) {
             "Extend Follow-Up Validity",
             `<form id="ext-form" class="stack-md">
               <p class="muted">Current valid until: ${esc(btn.dataset.cur)}</p>
-              <div class="field"><label>New Valid Until Date</label><input name="new_valid_until_date" type="date" required /></div>
+              <div class="field"><label>New Valid Until Date</label><input name="new_valid_until_date" type="date" min="${esc(todayIso())}" required /></div>
               <div class="field"><label>Reason</label><input name="reason" placeholder="Extended by doctor" /></div>
               <div id="ext-err" class="alert alert-error hidden"></div>
               <button type="submit" class="btn btn-primary">Extend Validity</button>
@@ -2199,11 +2711,15 @@ async function renderAdminBranches(container) {
 
 async function renderAdminStaff(container) {
   await loadDirectory();
-  const receptionists = await api("/api/auth/users?role=RECEPTIONIST");
+  const [allDoctors, receptionists] = await Promise.all([
+    api("/api/doctors?includeInactive=true"),
+    api("/api/auth/users?role=RECEPTIONIST"),
+  ]);
+  const activeDocCount = allDoctors.filter((d) => d.isActive).length;
   container.innerHTML = `
     <div class="card">
       <div class="card-header">
-        <h3>Doctors (${state.doctors.length})</h3>
+        <h3>Doctors (${allDoctors.length} total · ${activeDocCount} active)</h3>
         <div class="flex-wrap">
           <button type="button" class="btn btn-secondary btn-sm" id="btn-add-recep">+ Register Receptionist</button>
           <button type="button" class="btn btn-primary btn-sm" id="btn-add-doc">+ Register Doctor</button>
@@ -2211,17 +2727,21 @@ async function renderAdminStaff(container) {
       </div>
       <div class="table-wrap"><table>
         <thead><tr><th>Doctor</th><th>Specialization</th><th>Slot Duration</th><th>Status</th><th>Actions</th></tr></thead>
-        <tbody>${state.doctors
+        <tbody>${allDoctors
           .map(
             (d) => `<tr>
               <td><strong>${esc(d.fullName)}</strong><br/><span class="mono muted">${esc(shortId(d.doctorId))}</span></td>
               <td>${esc(d.specialization)}</td>
               <td>${d.consultationDurationMins} min</td>
-              <td>${statusPill(d.availabilityStatus)}</td>
+              <td>${d.isActive ? statusPill(d.availabilityStatus) : statusPill("UNAVAILABLE").replace("UNAVAILABLE", "INACTIVE")}</td>
               <td>
                 <div class="flex-wrap">
-                  <button class="btn btn-secondary btn-xs" data-sched="${esc(d.doctorId)}">Add Shift</button>
-                  <button class="btn btn-danger btn-xs" data-deact="${esc(d.doctorId)}">Deactivate</button>
+                  ${
+                    d.isActive
+                      ? `<button class="btn btn-secondary btn-xs" data-sched="${esc(d.doctorId)}" data-doc-name="${esc(d.fullName)}">Edit Shift</button>
+                         <button class="btn btn-danger btn-xs" data-deact="${esc(d.doctorId)}" data-doc-name="${esc(d.fullName)}">Deactivate</button>`
+                      : `<button class="btn btn-primary btn-xs" data-react-doc="${esc(d.doctorId)}" data-doc-name="${esc(d.fullName)}">Reactivate</button>`
+                  }
                 </div>
               </td>
             </tr>`
@@ -2246,7 +2766,11 @@ async function renderAdminStaff(container) {
                     <td>${esc(r.homeBranchId ? branchName(r.homeBranchId) : "—")}</td>
                     <td>${r.isActive ? statusPill("AVAILABLE").replace("AVAILABLE", "ACTIVE") : statusPill("UNAVAILABLE").replace("UNAVAILABLE", "INACTIVE")}</td>
                     <td>
-                      ${r.isActive ? `<button class="btn btn-danger btn-xs" data-deact-user="${esc(r.userId)}" data-user-name="${esc(r.name)}">Deactivate</button>` : `<span class="muted">Deactivated</span>`}
+                      ${
+                        r.isActive
+                          ? `<button class="btn btn-danger btn-xs" data-deact-user="${esc(r.userId)}" data-user-name="${esc(r.name)}">Deactivate</button>`
+                          : `<button class="btn btn-primary btn-xs" data-react-user="${esc(r.userId)}" data-user-name="${esc(r.name)}">Reactivate</button>`
+                      }
                     </td>
                   </tr>`
                 )
@@ -2270,9 +2794,10 @@ async function renderAdminStaff(container) {
         </div>
         <div class="form-row-3">
           <div class="field"><label>Branch</label><select name="branch_id">${branchOptionsHtml(state.selectedBranchId, false, true)}</select></div>
-          <div class="field"><label>Start</label><input name="start_time" type="time" value="09:00" /></div>
-          <div class="field"><label>End</label><input name="end_time" type="time" value="13:00" /></div>
+          <div class="field"><label>Start (optional)</label><input name="start_time" type="time" /></div>
+          <div class="field"><label>End (optional)</label><input name="end_time" type="time" /></div>
         </div>
+        <p class="muted" style="margin:0;font-size:12px;">Leave Start &amp; End blank to add custom shifts later under Add Shift or from the doctor's Availability &amp; Schedule page.</p>
         <div class="field"><label>Consultation Duration (mins)</label><input name="consultation_duration_mins" type="number" min="5" max="180" value="15" /></div>
         <div id="nd-err" class="alert alert-error hidden"></div>
         <button type="submit" class="btn btn-primary">Register Doctor</button>
@@ -2290,8 +2815,8 @@ async function renderAdminStaff(container) {
                 email: fd.get("email"),
                 password: fd.get("password"),
                 branch_id: fd.get("branch_id"),
-                start_time: fd.get("start_time"),
-                end_time: fd.get("end_time"),
+                start_time: fd.get("start_time") || null,
+                end_time: fd.get("end_time") || null,
                 consultation_duration_mins: Number(fd.get("consultation_duration_mins")),
               },
             });
@@ -2351,42 +2876,158 @@ async function renderAdminStaff(container) {
 
   container.querySelectorAll("[data-sched]").forEach((btn) =>
     btn.addEventListener("click", () => {
+      const docId = btn.dataset.sched;
+      const docLabel = btn.dataset.docName || doctorName(docId);
+      const dayNames = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
       openModal(
-        `Add Split-Shift Schedule — ${doctorName(btn.dataset.sched)}`,
-        `<form id="sc-form" class="stack-md">
-          <div class="form-row">
-            <div class="field"><label>Branch</label><select name="branch_id">${branchOptionsHtml("", false, true)}</select></div>
-            <div class="field"><label>Day of Week</label><select name="day_of_week">
-              ${["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"].map((d, i) => `<option value="${i}">${d}</option>`).join("")}
+        `Edit Shift — ${docLabel}`,
+        `<div class="stack-md">
+          <div class="stack-sm">
+            <h4 style="margin:0;">Current Configured Shifts</h4>
+            <div id="sc-existing"><div class="empty-state">Loading shifts...</div></div>
+          </div>
+          <form id="sc-form" class="stack-md" style="border-top:1px solid var(--border);padding-top:12px;">
+            <p id="sc-mode-hint" class="muted" style="margin:0;font-size:12px;">Select a shift above to edit it, or pick a branch &amp; day below.</p>
+            <div class="form-row">
+              <div class="field"><label>Branch</label><select name="branch_id" id="sc-branch">${branchOptionsHtml("", false, true)}</select></div>
+              <div class="field"><label>Day of Week</label><select name="day_of_week" id="sc-day">
+                ${dayNames.map((d, i) => `<option value="${i}">${d}</option>`).join("")}
+              </select></div>
+            </div>
+            <div class="field"><label>Status</label><select name="is_working_day" id="sc-working">
+              <option value="true">Working Day</option>
+              <option value="false">Day Off</option>
             </select></div>
-          </div>
-          <div class="form-row">
-            <div class="field"><label>Start Time</label><input name="start_time" type="time" value="14:00" required /></div>
-            <div class="field"><label>End Time</label><input name="end_time" type="time" value="18:00" required /></div>
-          </div>
-          <button type="submit" class="btn btn-primary">Add Shift</button>
-        </form>`,
+            <div class="form-row">
+              <div class="field"><label>Start Time</label><input name="start_time" id="sc-start" type="time" required /></div>
+              <div class="field"><label>End Time</label><input name="end_time" id="sc-end" type="time" required /></div>
+            </div>
+            <div id="sc-err" class="alert alert-error hidden"></div>
+            <button type="submit" class="btn btn-primary" id="sc-save-btn">Update Shift</button>
+          </form>
+        </div>`,
         (body) => {
+          const existingBox = body.querySelector("#sc-existing");
+          const branchSel = body.querySelector("#sc-branch");
+          const daySel = body.querySelector("#sc-day");
+          const workingSel = body.querySelector("#sc-working");
+          const startInp = body.querySelector("#sc-start");
+          const endInp = body.querySelector("#sc-end");
+          const hint = body.querySelector("#sc-mode-hint");
+          const errBox = body.querySelector("#sc-err");
+          const saveBtn = body.querySelector("#sc-save-btn");
+          let shifts = [];
+
+          function syncWorkingState() {
+            const working = workingSel.value === "true";
+            startInp.disabled = !working;
+            endInp.disabled = !working;
+            startInp.required = working;
+            endInp.required = working;
+          }
+
+          function renderShiftsTable() {
+            if (!shifts.length) {
+              existingBox.innerHTML = `<div class="empty-state">No shifts configured yet.</div>`;
+              return;
+            }
+            const sorted = [...shifts].sort(
+              (a, b) => Number(a.dayOfWeek) - Number(b.dayOfWeek) || (a.startTime || "").localeCompare(b.startTime || "")
+            );
+            const activeBranch = branchSel.value;
+            const activeDay = Number(daySel.value);
+            existingBox.innerHTML = `<div class="table-wrap" style="max-height:210px;overflow:auto;"><table>
+              <thead><tr><th>Day</th><th>Branch</th><th>Shift</th></tr></thead>
+              <tbody>${sorted
+                .map((s) => {
+                  const isSel = s.branchId === activeBranch && Number(s.dayOfWeek) === activeDay;
+                  return `<tr data-pick-shift="${esc(s.branchId)}" data-pick-day="${esc(s.dayOfWeek)}" style="cursor:pointer;${isSel ? "background:var(--teal-50);" : ""}">
+                    <td><strong>${esc(dayNames[Number(s.dayOfWeek)] || s.dayOfWeek)}</strong></td>
+                    <td>${esc(branchName(s.branchId))}</td>
+                    <td class="mono" style="white-space:nowrap;">${s.isWorkingDay ? `${esc(s.startTime)} – ${esc(s.endTime)}` : `<span class="muted">Day Off</span>`}</td>
+                  </tr>`;
+                })
+                .join("")}</tbody>
+            </table></div>`;
+
+            existingBox.querySelectorAll("[data-pick-shift]").forEach((row) => {
+              row.addEventListener("click", () => {
+                branchSel.value = row.dataset.pickShift;
+                daySel.value = row.dataset.pickDay;
+                fillFromSelection();
+                if (!startInp.disabled) startInp.focus();
+              });
+            });
+          }
+
+          function fillFromSelection() {
+            const bId = branchSel.value;
+            const dow = Number(daySel.value);
+            const match = shifts.find((s) => s.branchId === bId && Number(s.dayOfWeek) === dow);
+            errBox.classList.add("hidden");
+            if (match) {
+              workingSel.value = match.isWorkingDay ? "true" : "false";
+              startInp.value = match.startTime || "";
+              endInp.value = match.endTime || "";
+              hint.textContent = `Editing ${dayNames[dow]} shift at ${branchName(bId)}.`;
+              saveBtn.textContent = "Update Shift";
+            } else {
+              workingSel.value = "true";
+              startInp.value = "";
+              endInp.value = "";
+              hint.textContent = `No shift saved yet for ${dayNames[dow]} at ${branchName(bId)} — saving will add it.`;
+              saveBtn.textContent = "Save Shift";
+            }
+            syncWorkingState();
+            renderShiftsTable();
+          }
+
+          async function loadShifts(keepSelection) {
+            try {
+              shifts = await api(`/api/doctors/${encodeURIComponent(docId)}/schedules`);
+              const sorted = [...shifts].sort(
+                (a, b) => Number(a.dayOfWeek) - Number(b.dayOfWeek) || (a.startTime || "").localeCompare(b.startTime || "")
+              );
+              if (!keepSelection && sorted.length) {
+                branchSel.value = sorted[0].branchId;
+                daySel.value = String(sorted[0].dayOfWeek);
+              }
+              fillFromSelection();
+            } catch (err) {
+              existingBox.innerHTML = `<div class="alert alert-error">${esc(err.message)}</div>`;
+            }
+          }
+
+          branchSel.addEventListener("change", fillFromSelection);
+          daySel.addEventListener("change", fillFromSelection);
+          workingSel.addEventListener("change", syncWorkingState);
+
           body.querySelector("#sc-form").addEventListener("submit", async (e) => {
             e.preventDefault();
-            const fd = new FormData(e.target);
+            errBox.classList.add("hidden");
+            const working = workingSel.value === "true";
+            const startVal = working ? startInp.value : (startInp.value || "09:00");
+            const endVal = working ? endInp.value : (endInp.value || "17:00");
             try {
-              await api(`/api/doctors/${btn.dataset.sched}/schedules`, {
+              await api(`/api/doctors/${encodeURIComponent(docId)}/schedules`, {
                 method: "POST",
                 body: {
-                  branch_id: fd.get("branch_id"),
-                  day_of_week: Number(fd.get("day_of_week")),
-                  start_time: fd.get("start_time"),
-                  end_time: fd.get("end_time"),
-                  is_working_day: true,
+                  branch_id: branchSel.value,
+                  day_of_week: Number(daySel.value),
+                  start_time: startVal,
+                  end_time: endVal,
+                  is_working_day: working,
                 },
               });
-              closeModal();
-              showToast("Shift added!", "success");
+              showToast("Shift updated!", "success");
+              await loadShifts(true);
             } catch (err) {
-              showToast(err.message, "error");
+              errBox.textContent = err.message;
+              errBox.classList.remove("hidden");
             }
           });
+
+          loadShifts(false);
         }
       );
     })
@@ -2394,10 +3035,30 @@ async function renderAdminStaff(container) {
 
   container.querySelectorAll("[data-deact]").forEach((btn) =>
     btn.addEventListener("click", async () => {
-      if (!confirm(`Soft-deactivate ${doctorName(btn.dataset.deact)}? Historical records remain preserved.`)) return;
+      if (!confirm(`Deactivate ${btn.dataset.docName}? They will be removed from future bookings/login, existing upcoming appointments will be flagged for reassignment, and historical records will still show their name.`)) return;
       try {
-        await api(`/api/doctors/${btn.dataset.deact}`, { method: "DELETE" });
-        showToast("Doctor deactivated (history retained).", "success");
+        const res = await api(`/api/doctors/${btn.dataset.deact}`, { method: "DELETE" });
+        const flagged = res.flaggedAppointments || 0;
+        const removed = res.removedFromQueue || 0;
+        showToast(
+          flagged || removed
+            ? `Doctor deactivated. ${flagged} appointment(s) flagged for reassignment, ${removed} removed from queue.`
+            : "Doctor deactivated (historical records retained).",
+          "success"
+        );
+        await renderCurrentView();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    })
+  );
+
+  container.querySelectorAll("[data-react-doc]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      if (!confirm(`Reactivate ${btn.dataset.docName}? They will be able to log in and receive new bookings again.`)) return;
+      try {
+        await api(`/api/doctors/${btn.dataset.reactDoc}/reactivate`, { method: "PATCH" });
+        showToast("Doctor reactivated.", "success");
         await renderCurrentView();
       } catch (err) {
         showToast(err.message, "error");
@@ -2407,10 +3068,23 @@ async function renderAdminStaff(container) {
 
   container.querySelectorAll("[data-deact-user]").forEach((btn) =>
     btn.addEventListener("click", async () => {
-      if (!confirm(`Deactivate receptionist ${btn.dataset.userName}?`)) return;
+      if (!confirm(`Deactivate receptionist ${btn.dataset.userName}? They will be blocked from logging in while history remains preserved.`)) return;
       try {
         await api(`/api/auth/users/${btn.dataset.deactUser}`, { method: "DELETE" });
         showToast("Receptionist deactivated.", "success");
+        await renderCurrentView();
+      } catch (err) {
+        showToast(err.message, "error");
+      }
+    })
+  );
+
+  container.querySelectorAll("[data-react-user]").forEach((btn) =>
+    btn.addEventListener("click", async () => {
+      if (!confirm(`Reactivate receptionist ${btn.dataset.userName}? They will be able to log in again.`)) return;
+      try {
+        await api(`/api/auth/users/${btn.dataset.reactUser}/reactivate`, { method: "PATCH" });
+        showToast("Receptionist reactivated.", "success");
         await renderCurrentView();
       } catch (err) {
         showToast(err.message, "error");
@@ -2457,14 +3131,15 @@ async function renderAdminRules(container) {
       return;
     }
     body.innerHTML = `<div class="table-wrap"><table>
-      <thead><tr><th>Time</th><th>Action</th><th>Entity</th><th>New Value</th><th>Reason</th></tr></thead>
+      <thead><tr><th>Time</th><th>Action</th><th>By</th><th>Record</th><th>Details</th><th>Reason</th></tr></thead>
       <tbody>${logs
         .map(
           (l) => `<tr>
-            <td class="muted">${esc(formatDateTime(l.createdAt))}</td>
-            <td><strong>${esc(l.action)}</strong></td>
-            <td class="mono">${esc(l.entityType)} · ${esc(shortId(l.entityId))}</td>
-            <td class="mono">${esc(shortId(l.newValue || "—"))}</td>
+            <td class="muted" style="white-space:nowrap;">${esc(formatDateTime(l.createdAt))}</td>
+            <td><strong>${esc(l.actionLabel || l.action)}</strong></td>
+            <td>${esc(l.actorName || "System (Auto)")}<div class="muted" style="font-size:11px;">${esc(l.actorRole || "")}</div></td>
+            <td>${esc(l.entityLabel || l.entityType)}<div class="muted" style="font-size:11px;">${esc(l.entityType)}</div></td>
+            <td>${esc(l.changeSummary || l.newValue || "—")}</td>
             <td>${esc(l.reason || "—")}</td>
           </tr>`
         )
@@ -2475,8 +3150,8 @@ async function renderAdminRules(container) {
   document.getElementById("btn-run-sweep").addEventListener("click", async () => {
     try {
       const res = await api("/api/admin/rules/no-show-sweep", { method: "POST", body: {} });
-      showToast(`Sweep complete: ${res.markedNoShowCount} NO_SHOW, ${res.markedMissedFollowUpsCount} MISSED follow-ups.`, "success");
       await loadAudit();
+      showNoShowSweepModal(res);
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -2571,7 +3246,21 @@ document.addEventListener("DOMContentLoaded", () => {
     await loadNotifications();
     openDrawer();
   });
-  document.getElementById("drawer-close").addEventListener("click", closeDrawer);
+  document.getElementById("drawer-clear-all").addEventListener("click", async () => {
+  if (!state.notifications.length) return;
+  const clearBtn = document.getElementById("drawer-clear-all");
+  clearBtn.disabled = true;
+  try {
+    await api("/api/notifications/me", { method: "DELETE" });
+    state.notifications = [];
+    renderNotificationsDrawer();
+    showToast("All notifications cleared.", "success");
+  } catch (err) {
+    clearBtn.disabled = false;
+    showToast(err.message, "error");
+  }
+});
+document.getElementById("drawer-close").addEventListener("click", closeDrawer);
   document.getElementById("drawer-overlay").addEventListener("click", (e) => {
     if (e.target.id === "drawer-overlay") closeDrawer();
   });

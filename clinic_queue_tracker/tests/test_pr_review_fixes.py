@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from app.config import Settings
-from app.models.domain_models import Appointment, FollowUpRecommendation
+from app.models.domain_models import Appointment, DoctorSchedule, FollowUpRecommendation
 from tests.conftest import auth_headers
 
 
@@ -49,7 +49,7 @@ def _book_slot(client, token, patient_id, doctor_id, branch_id, date_str, time_s
 def test_checkin_at_10_00_local_succeeds_on_server_time(clinic_setup):
     client = clinic_setup["client"]
     rh = auth_headers(clinic_setup["recep_token"])
-    target_date = "2026-12-30"
+    target_date = (datetime.now() + timedelta(days=5)).strftime("%Y-%m-%d")
 
     booked = _book_slot(
         client,
@@ -63,7 +63,7 @@ def test_checkin_at_10_00_local_succeeds_on_server_time(clinic_setup):
     assert booked.status_code == 201, booked.text
     appt_id = booked.json()["appointmentId"]
 
-    local_10 = datetime(2026, 12, 30, 10, 0, 0)
+    local_10 = datetime.strptime(f"{target_date} 10:00:00", "%Y-%m-%d %H:%M:%S")
     with patch("app.services.appointment_service.clinic_now_naive", return_value=local_10):
         ci = client.post(
             f"/api/appointments/{appt_id}/check-in",
@@ -118,14 +118,66 @@ def test_future_reference_timestamp_cannot_drive_no_show_sweep(clinic_setup):
 
 def test_same_doctor_cannot_be_booked_at_two_branches_overlapping(clinic_setup):
     client = clinic_setup["client"]
-    target_date = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
+    ah = auth_headers(clinic_setup["admin_token"])
+    target_dt = datetime.now() + timedelta(days=3)
+    target_date = target_dt.strftime("%Y-%m-%d")
+    dow = target_dt.weekday()
+    dk = clinic_setup["dr_kumar"]["doctorId"]
+    ba = clinic_setup["branch_a"]["branchId"]
+    bb = clinic_setup["branch_b"]["branchId"]
+
+    # 1. API blocks overlapping shifts and shifts with < 60-min gap across branches
+    overlap_res = client.post(
+        f"/api/doctors/{dk}/schedules",
+        headers=ah,
+        json={
+            "branch_id": bb,
+            "day_of_week": dow,
+            "start_time": "10:00",
+            "end_time": "18:00",
+            "is_working_day": True,
+        },
+    )
+    assert overlap_res.status_code == 409
+    assert overlap_res.json()["errorCode"] == "CROSS_BRANCH_SHIFT_CONFLICT"
+
+    short_gap_res = client.post(
+        f"/api/doctors/{dk}/schedules",
+        headers=ah,
+        json={
+            "branch_id": bb,
+            "day_of_week": dow,
+            "start_time": "13:30",
+            "end_time": "18:00",
+            "is_working_day": True,
+        },
+    )
+    assert short_gap_res.status_code == 409
+    assert short_gap_res.json()["errorCode"] == "CROSS_BRANCH_SHIFT_CONFLICT"
+
+    # 2. Even with legacy overlapping shift rows in DB, booking still blocks cross-branch overlap
+    db = clinic_setup["SessionLocal"]()
+    try:
+        db.add(
+            DoctorSchedule(
+                doctor_id=dk,
+                branch_id=bb,
+                day_of_week=dow,
+                start_time="09:00",
+                end_time="18:00",
+                is_working_day=True,
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
 
     first = _book_slot(
         client,
         clinic_setup["p1_token"],
         clinic_setup["p1"]["patientId"],
-        clinic_setup["dr_kumar"]["doctorId"],
-        clinic_setup["branch_a"]["branchId"],
+        dk,
+        ba,
         target_date,
         "10:00",
     )
@@ -135,8 +187,8 @@ def test_same_doctor_cannot_be_booked_at_two_branches_overlapping(clinic_setup):
         client,
         clinic_setup["p2_token"],
         clinic_setup["p2"]["patientId"],
-        clinic_setup["dr_kumar"]["doctorId"],
-        clinic_setup["branch_b"]["branchId"],
+        dk,
+        bb,
         target_date,
         "10:00",
     )
